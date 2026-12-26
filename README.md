@@ -22,9 +22,8 @@ This driver accesses the chip only inside an update. You choose who asks for one
 
 ```yaml
 external_components:
-  - source:
-      type: local
-      path: esphome-emc230x/components
+  - source: github://t3hk0d3/esphome-emc230x@main
+    components: [emc230x]
 
 i2c:
   sda: 19
