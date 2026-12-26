@@ -1,0 +1,160 @@
+# An EMC2305 that is only accessed when your own code asks for it.
+#
+# If that code stops, the traffic to the chip stops with it, and 4 s later the chip's watchdog sets every fan to full
+# speed. Here an interval: stands in for "your own code". The controls below it are for tests on the bench.
+#
+# There is no Wi-Fi and no api: here. Add your own.
+
+esphome:
+  name: emc230x-on-request
+
+esp32:
+  board: esp32-c6-devkitc-1
+  framework:
+    type: esp-idf
+
+logger:
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+
+i2c:
+  sda: 19
+  scl: 18
+  scan: false  # a scan would touch the chip before the start sequence does
+
+emc230x:
+  id: fan_chip
+  model: EMC2305
+  address: 0x4D
+  update_interval: never
+  channels: [1, 2, 3, 4]
+  watchdog: true
+  pwm_frequency: 26kHz
+  tach_edges: 3
+  tach_multiplier: 1
+  ramp_time: 0.8s
+  noise_filter: true
+  fan_alerts: true
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: id(fan_chip).run_update();
+
+number:
+  - platform: template
+    name: "Fan 1 Duty"
+    min_value: 0
+    max_value: 255
+    step: 1
+    initial_value: 255
+    optimistic: true
+    set_action:
+      - lambda: id(fan_chip).set_duty(1, x);
+  - platform: template
+    name: "Fan 2 Duty"
+    min_value: 0
+    max_value: 255
+    step: 1
+    initial_value: 255
+    optimistic: true
+    set_action:
+      - lambda: id(fan_chip).set_duty(2, x);
+  - platform: template
+    name: "Fan 3 Duty"
+    min_value: 0
+    max_value: 255
+    step: 1
+    initial_value: 255
+    optimistic: true
+    set_action:
+      - lambda: id(fan_chip).set_duty(3, x);
+  - platform: template
+    name: "Fan 4 Duty"
+    min_value: 0
+    max_value: 255
+    step: 1
+    initial_value: 255
+    optimistic: true
+    set_action:
+      - lambda: id(fan_chip).set_duty(4, x);
+
+select:
+  - platform: template
+    name: "Tach Edges"
+    options: ["3", "5"]
+    initial_option: "3"
+    optimistic: true
+    set_action:
+      - lambda: 'id(fan_chip).set_tach_edges(x == "5" ? 5 : 3);'
+
+switch:
+  - platform: template
+    name: "Chip Watchdog"
+    optimistic: true
+    restore_mode: ALWAYS_ON
+    turn_on_action:
+      - lambda: id(fan_chip).set_watchdog(true);
+    turn_off_action:
+      - lambda: id(fan_chip).set_watchdog(false);
+  - platform: template
+    name: "Stop Chip Traffic"
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_on_action:
+      - lambda: id(fan_chip).set_paused(true);
+    turn_off_action:
+      - lambda: id(fan_chip).set_paused(false);
+
+sensor:
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 1
+    name: "Fan 1 RPM"
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 2
+    name: "Fan 2 RPM"
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 3
+    name: "Fan 3 RPM"
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 4
+    name: "Fan 4 RPM"
+  - platform: emc230x
+    emc230x_id: fan_chip
+    type: failed_transfers
+    name: "Failed Transfers"
+  - platform: emc230x
+    emc230x_id: fan_chip
+    type: chip_resets
+    name: "Chip Resets"
+
+binary_sensor:
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 1
+    name: "Fan 1 Stall"
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 2
+    name: "Fan 2 Stall"
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 3
+    name: "Fan 3 Stall"
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 4
+    name: "Fan 4 Stall"
+  # If the chip's ALERT pin is wired up:
+  # - platform: gpio
+  #   name: "Fan Alert"
+  #   pin:
+  #     number: 20
+  #     inverted: true

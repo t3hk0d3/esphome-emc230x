@@ -1,0 +1,99 @@
+# An EMC2305 on a timer: ESPHome runs one update per second by itself.
+#
+# This is the simple way. Its weak side: the timer keeps feeding the chip's watchdog even when the code that chooses
+# the speeds has stopped. If that matters, see on-request.yaml.
+#
+# There is no Wi-Fi and no api: here. Add your own.
+
+esphome:
+  name: emc230x-timer
+
+esp32:
+  board: esp32-c6-devkitc-1
+  framework:
+    type: esp-idf
+
+logger:
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+
+i2c:
+  sda: 19
+  scl: 18
+  scan: false  # a scan would touch the chip before the start sequence does
+
+emc230x:
+  id: fan_chip
+  model: EMC2305
+  address: 0x4D
+  update_interval: 1s
+
+# For fan:, climate: or your own automations. A channel runs at full speed until something sets its output.
+output:
+  - platform: emc230x
+    emc230x_id: fan_chip
+    id: fan_1_pwm
+    channel: 1
+  - platform: emc230x
+    emc230x_id: fan_chip
+    id: fan_2_pwm
+    channel: 2
+  - platform: emc230x
+    emc230x_id: fan_chip
+    id: fan_3_pwm
+    channel: 3
+  - platform: emc230x
+    emc230x_id: fan_chip
+    id: fan_4_pwm
+    channel: 4
+  - platform: emc230x
+    emc230x_id: fan_chip
+    id: fan_5_pwm
+    channel: 5
+
+sensor:
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 1
+    name: "Fan 1 RPM"
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 2
+    name: "Fan 2 RPM"
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 3
+    name: "Fan 3 RPM"
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 4
+    name: "Fan 4 RPM"
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 5
+    name: "Fan 5 RPM"
+
+binary_sensor:
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 1
+    name: "Fan 1 Stall"
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 2
+    name: "Fan 2 Stall"
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 3
+    name: "Fan 3 Stall"
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 4
+    name: "Fan 4 Stall"
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 5
+    name: "Fan 5 Stall"
