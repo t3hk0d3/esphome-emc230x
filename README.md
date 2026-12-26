@@ -2,6 +2,8 @@
 
 An ESPHome external component for Microchip's EMC2305, an I2C controller for five PWM fans with speed measurement.
 
+> **This is an AI-driven project.** The design, code, tests and documentation are written by Anthropic's Claude, under the direction of a human maintainer. Check it yourself before you trust it with cooling that matters.
+
 **Not tested on hardware yet.** The logic is tested on the PC against a simulated chip, and the examples compile for the ESP32-C6 with ESPHome 2026.10.2 and ESP-IDF 5.5.6.
 
 | Chip | Supported | Tested on hardware |
