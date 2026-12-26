@@ -80,6 +80,9 @@ class Driver {
   TargetResult set_target_rpm(uint8_t channel, float rpm);
   /// The chip is holding a target on this channel, as of the last update, if that returned OK.
   bool is_rpm_controlled(uint8_t channel) const;
+  /// The channels taken back from the chip since the last call, because their tach signal was lost. Bit n-1 is channel
+  /// n. They stay at full speed for 5 minutes, whatever targets are set.
+  uint8_t take_lost_tach_signals();
 
   /// While paused, run_update() makes no access.
   void set_paused(bool paused);
@@ -123,7 +126,7 @@ class Driver {
   bool start_sequence_();
   bool normal_update_(uint32_t now_ms);
   bool check_channel_(uint8_t channel, bool watchdog_expired);
-  bool write_channel_(uint8_t channel, bool watchdog_expired);
+  bool write_channel_(uint8_t channel, bool watchdog_expired, uint32_t now_ms);
   bool hand_over_(uint8_t channel, uint16_t count);
   bool write_target_(uint8_t channel, uint16_t count);
   bool end_rpm_mode_(uint8_t channel, uint8_t duty);
@@ -140,6 +143,7 @@ class Driver {
 
   std::array<Channel, MAX_CHANNELS> channels_{};  // index 0 is channel 1
   uint8_t stalled_{0};                            // bit n-1 is channel n
+  uint8_t lost_tach_signals_{0};                  // the same
 
   uint32_t failed_transfers_{0};
   uint32_t chip_resets_{0};

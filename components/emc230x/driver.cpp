@@ -99,6 +99,12 @@ bool Driver::take_watchdog_expired() {
   return expired;
 }
 
+uint8_t Driver::take_lost_tach_signals() {
+  const uint8_t channels = this->lost_tach_signals_;
+  this->lost_tach_signals_ = 0;
+  return channels;
+}
+
 bool Driver::is_in_use_(uint8_t channel) const {
   return channel >= 1 && channel <= this->settings_.channel_count &&
          (this->settings_.channels_in_use & (1 << (channel - 1)));
@@ -213,7 +219,7 @@ bool Driver::normal_update_(uint32_t now_ms) {
 
   // Last, so that a fan is only slowed down by an update in which the chip has proved that it can be read.
   for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
-    if (this->is_in_use_(channel) && !this->write_channel_(channel, watchdog_expired))
+    if (this->is_in_use_(channel) && !this->write_channel_(channel, watchdog_expired, now_ms))
       return false;
   }
   return true;
@@ -234,8 +240,8 @@ bool Driver::check_channel_(uint8_t channel, bool watchdog_expired) {
           this->check_(channel_register(channel, REG_TARGET_HIGH), 0xFF, target_high_byte(held_count), SETTINGS_LOST));
 }
 
-bool Driver::write_channel_(uint8_t channel, bool watchdog_expired) {
-  const Channel &state = this->channels_[channel - 1];
+bool Driver::write_channel_(uint8_t channel, bool watchdog_expired, uint32_t now_ms) {
+  Channel &state = this->channels_[channel - 1];
   const bool handed_over = state.held_count != 0;
 
   if (!state.wants_target) {
@@ -249,10 +255,18 @@ bool Driver::write_channel_(uint8_t channel, bool watchdog_expired) {
   const Target target = target_from_rpm(state.target_rpm, this->settings_.tach_edges, this->settings_.tach_multiplier);
   if (handed_over && (watchdog_expired || target.result != TargetResult::ACCEPTED))
     return this->end_rpm_mode_(channel, DUTY_FULL);
+  if (handed_over && state.tach.has_failed()) {
+    // Without a tach signal the chip takes the fan for stopped, and may keep it slow with its attempts to restart it.
+    state.tach.start_hold(now_ms);
+    this->lost_tach_signals_ |= 1 << (channel - 1);
+    return this->end_rpm_mode_(channel, DUTY_FULL);
+  }
   if (handed_over)
     return target.count == state.held_count || this->write_target_(channel, target.count);
-  if (target.result == TargetResult::ACCEPTED && state.tach.is_good())
+  if (target.result == TargetResult::ACCEPTED && state.tach.is_good() && !state.tach.is_held()) {
+    state.tach.start_watch();
     return this->hand_over_(channel, target.count);
+  }
   return this->write_(channel_register(channel, REG_FAN_SETTING), DUTY_FULL);
 }
 

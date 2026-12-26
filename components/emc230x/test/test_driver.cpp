@@ -909,6 +909,197 @@ TEST(Driver_set_paused, handed_over_and_resumed_in_time__needs_no_other_handover
   EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
 }
 
+// --- run_update: supervision of the tach signal ---
+
+namespace {
+
+/// The tach signal of channel 2 has been dead for 5 s, and the driver has taken the fan back. The access list holds
+/// that update.
+struct TakenBackBench : HandedOverBench {
+  TakenBackBench() {
+    this->counts[1] = 8191;
+    for (int seconds = 0; seconds <= 5; seconds++)
+      EXPECT_EQ(this->update(), UpdateResult::OK);
+    EXPECT_FALSE(this->driver.is_rpm_controlled(2));
+    this->taken_back_at = this->now;
+  }
+
+  uint32_t taken_back_at;
+};
+
+}  // namespace
+
+TEST(Driver_run_update, tach_signal_dead_for_less_than_5_s__chip_keeps_the_fan) {
+  HandedOverBench bench;
+  bench.counts[1] = 8191;
+  bench.update();
+  for (uint32_t after_ms : {1000, 1000, 1000, 1000, 999}) {
+    EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+    EXPECT_EQ(bench.update(after_ms), UpdateResult::OK);
+    EXPECT_EQ(writes_to_channel(bench.chip, 2), Writes{});
+  }
+  EXPECT_EQ(bench.driver.take_lost_tach_signals(), 0);
+}
+
+TEST(Driver_run_update, tach_signal_dead_for_5_s__fan_is_taken_back_to_full_speed) {
+  TakenBackBench bench;
+  EXPECT_EQ(writes_to_channel(bench.chip, 2), (Writes{{0x42, 0x00}, {0x40, 255}}));
+  const auto &accesses = bench.chip.accesses;
+  const auto rpm_mode_off = std::find_if(accesses.begin(), accesses.end(), [](const Access &access) {
+    return access.kind == Access::Kind::WRITE && access.address == 0x42;
+  });
+  ASSERT_LT(rpm_mode_off + 1, accesses.end());
+  EXPECT_EQ((rpm_mode_off + 1)->address, 0x40);
+  EXPECT_EQ(bench.chip.registers[0x43], 0x28);  // no ramp, although ramp_time is set
+  EXPECT_EQ(bench.chip.effective_duty(2), 255);
+}
+
+TEST(Driver_take_lost_tach_signals, fan_taken_back__names_its_channel_once) {
+  TakenBackBench bench;
+  EXPECT_EQ(bench.driver.take_lost_tach_signals(), 0b00010);
+  EXPECT_EQ(bench.driver.take_lost_tach_signals(), 0);
+  bench.update();
+  EXPECT_EQ(bench.driver.take_lost_tach_signals(), 0);
+}
+
+TEST(Driver_run_update, count_frozen__fan_is_taken_back_after_15_s) {
+  HandedOverBench bench;
+  bench.frozen = true;  // at the count of the handover
+  for (int seconds = 1; seconds < 15; seconds++) {
+    bench.update();
+    EXPECT_TRUE(bench.driver.is_rpm_controlled(2)) << seconds;
+  }
+  bench.update();
+  EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+  EXPECT_EQ(bench.chip.effective_duty(2), 255);
+}
+
+TEST(Driver_run_update, fan_stalls_and_restarts_again_and_again__is_taken_back) {
+  HandedOverBench bench;
+  for (int seconds = 0; seconds < 10; seconds++) {
+    bench.counts[1] = seconds % 3 == 0 ? 8191 : 1500;
+    bench.update();
+  }
+  EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+  EXPECT_EQ(bench.chip.effective_duty(2), 255);
+  EXPECT_EQ(bench.driver.take_lost_tach_signals(), 0b00010);
+}
+
+TEST(Driver_run_update, taken_back_and_fan_turns_again__waits_5_minutes_whatever_targets_are_set) {
+  TakenBackBench bench;
+  bench.counts[1] = 1500;
+  float target = 1000.0f;
+  while (bench.now < bench.taken_back_at + 299000) {
+    target = target == 1000.0f ? 2000.0f : 1000.0f;
+    bench.driver.set_target_rpm(2, target);
+    ASSERT_EQ(bench.update(), UpdateResult::OK);
+    ASSERT_EQ(writes_to_channel(bench.chip, 2), (Writes{{0x40, 255}})) << bench.now;
+  }
+  bench.driver.set_target_rpm(2, 1500.0f);
+  bench.update();
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+  EXPECT_EQ(bench.chip.applied_targets[1], 1311);
+}
+
+TEST(Driver_run_update, handed_over_again_after_5_minutes__starts_with_a_new_episode) {
+  TakenBackBench bench;
+  bench.counts[1] = 1500;
+  bench.update(300000);
+  ASSERT_TRUE(bench.driver.is_rpm_controlled(2));
+  bench.counts[1] = 8191;
+  bench.update();
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+}
+
+TEST(Driver_run_update, taken_back_and_a_new_percentage__gets_it_with_the_usual_ramp) {
+  TakenBackBench bench;
+  bench.driver.set_duty(2, 77);
+  EXPECT_EQ(bench.update(), UpdateResult::OK);
+  EXPECT_EQ(writes_to_channel(bench.chip, 2), (Writes{{0x40, 77}, {0x47, 32}, {0x43, 0x68}}));
+}
+
+TEST(Driver_run_update, taken_back_then_percentage_then_target__still_waits_for_the_5_minutes) {
+  TakenBackBench bench;
+  bench.counts[1] = 1500;
+  bench.driver.set_duty(2, 77);
+  bench.update();
+  bench.driver.set_target_rpm(2, 1000.0f);
+  bench.update();
+  EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+  EXPECT_EQ(bench.chip.effective_duty(2), 255);
+}
+
+TEST(Driver_run_update, taken_back_then_an_update_fails__still_waits_for_the_5_minutes) {
+  TakenBackBench bench;
+  bench.counts[1] = 1500;
+  bench.chip.fail_transfer(0);
+  EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+  EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+  EXPECT_EQ(bench.update(), UpdateResult::OK);
+  EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+  EXPECT_EQ(bench.chip.effective_duty(2), 255);
+}
+
+TEST(Driver_run_update, one_tach_signal_dead__only_that_fan_is_taken_back) {
+  HandedOverBench bench;
+  bench.driver.set_target_rpm(3, 1000.0f);
+  bench.update();
+  bench.counts[1] = 8191;
+  for (int seconds = 0; seconds <= 5; seconds++)
+    bench.update();
+  EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(3));
+  EXPECT_EQ(bench.driver.take_lost_tach_signals(), 0b00010);
+}
+
+TEST(Driver_run_update, new_target_when_the_signal_is_given_up__fan_is_taken_back) {
+  HandedOverBench bench;
+  bench.counts[1] = 8191;
+  for (int seconds = 0; seconds < 5; seconds++)
+    bench.update();
+  ASSERT_TRUE(bench.driver.is_rpm_controlled(2));
+  bench.driver.set_target_rpm(2, 2000.0f);
+  bench.update();
+  EXPECT_EQ(writes_to_channel(bench.chip, 2), (Writes{{0x42, 0x00}, {0x40, 255}}));
+}
+
+TEST(Driver_run_update, any_transfer_of_taking_a_fan_back_fails__ends_the_update) {
+  expect_every_failed_transfer_ends_the_update([] {
+    auto bench = std::make_unique<HandedOverBench>();
+    bench->driver.set_duty(1, 20);
+    bench->counts[1] = 8191;
+    for (int seconds = 0; seconds < 5; seconds++)
+      bench->update();
+    EXPECT_TRUE(bench->driver.is_rpm_controlled(2));
+    bench->chip.accesses.clear();
+    return bench;
+  });
+}
+
+TEST(Driver_run_update, watchdog_expired_with_a_dead_signal__reports_no_lost_signal_and_does_not_wait) {
+  HandedOverBench bench;
+  bench.counts[1] = 8191;
+  bench.update();
+  bench.chip.expire_watchdog(true);
+  EXPECT_EQ(bench.update(5000), UpdateResult::OK);
+  EXPECT_EQ(bench.chip.effective_duty(2), 255);
+  EXPECT_EQ(bench.driver.take_lost_tach_signals(), 0);
+  bench.counts[1] = 1500;
+  bench.update();
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+}
+
+TEST(Driver_run_update, percentage_and_a_dead_signal__changes_nothing) {
+  TurningBench bench;
+  bench.driver.set_duty(2, 77);
+  bench.counts[1] = 8191;
+  for (int seconds = 0; seconds < 20; seconds++) {
+    EXPECT_EQ(bench.update(), UpdateResult::OK);
+    EXPECT_EQ(writes_to_channel(bench.chip, 2), (Writes{{0x40, 77}}));
+  }
+  EXPECT_EQ(bench.driver.take_lost_tach_signals(), 0);
+}
+
 // --- set_tach_edges, set_watchdog ---
 
 TEST(Driver_set_tach_edges, new_value__is_sent_with_the_next_update) {
