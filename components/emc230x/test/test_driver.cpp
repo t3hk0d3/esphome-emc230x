@@ -50,16 +50,11 @@ TEST(Driver_run_update, first_update_after_boot__writes_in_the_fail_safe_order) 
   const std::vector<uint8_t> writes = bench.chip.written_addresses();
   ASSERT_GE(writes.size(), 18u);
 
-  EXPECT_EQ(writes[0], 0x20);
-
-  // Everything that could keep full speed from being full
-  std::vector<uint8_t> before_speeds(writes.begin() + 1, writes.begin() + 13);
-  std::sort(before_speeds.begin(), before_speeds.end());
-  EXPECT_EQ(before_speeds,
-            (std::vector<uint8_t>{0x2A, 0x2B, 0x32, 0x33, 0x42, 0x43, 0x52, 0x53, 0x62, 0x63, 0x72, 0x73}));
-
-  EXPECT_EQ(std::vector<uint8_t>(writes.begin() + 13, writes.begin() + 18),
-            (std::vector<uint8_t>{0x30, 0x40, 0x50, 0x60, 0x70}));
+  // Everything that could keep full speed from being full goes first. When RPM mode ends, the chip falls back to an old
+  // speed, so full speed follows for each channel at once.
+  EXPECT_EQ(std::vector<uint8_t>(writes.begin(), writes.begin() + 18),
+            (std::vector<uint8_t>{0x20, 0x2A, 0x2B, 0x33, 0x32, 0x30, 0x43, 0x42, 0x40, 0x53, 0x52, 0x50, 0x63, 0x62,
+                                  0x60, 0x73, 0x72, 0x70}));
 
   std::vector<uint8_t> after_speeds(writes.begin() + 18, writes.end());
   std::sort(after_speeds.begin(), after_speeds.end());
@@ -154,6 +149,28 @@ TEST(Driver_run_update, chip_was_in_rpm_mode__every_channel_is_at_full_speed) {
     EXPECT_EQ(bench.chip.effective_duty(channel), 255) << "channel " << int(channel);
 }
 
+TEST(Driver_run_update, chip_was_in_rpm_mode_and_any_transfer_fails__at_most_one_channel_is_at_its_old_speed) {
+  size_t transfers = 1;
+  for (size_t k = 0; k < transfers; k++) {
+    SCOPED_TRACE("transfer " + std::to_string(k));
+    Bench bench;
+    for (uint8_t base = 0x30; base <= 0x70; base += 0x10) {
+      bench.chip.registers[base] = 40;
+      bench.chip.registers[base + 2] = 0xAB;
+    }
+    if (k > 0)  // the first round counts the transfers
+      bench.chip.fail_transfer(k - 1);
+    bench.driver.run_update(0);
+    if (k == 0)
+      transfers = bench.chip.accesses.size() + 1;
+    EXPECT_LE(std::count_if(std::begin(ALL_CHANNELS), std::end(ALL_CHANNELS),
+                            [&bench](uint8_t channel) {
+                              return !bench.chip.is_in_rpm_mode(channel) && bench.chip.effective_duty(channel) < 255;
+                            }),
+              1);
+  }
+}
+
 TEST(Driver_run_update, chip_had_inverted_polarity__every_channel_is_at_full_speed) {
   Bench bench;
   bench.chip.registers[0x2A] = 0x1F;
@@ -229,6 +246,17 @@ void expect_no_readings(const Driver &driver) {
 TEST(Driver_run_update, second_update__returns_ok) {
   StartedBench bench;
   EXPECT_EQ(bench.driver.run_update(1000), UpdateResult::OK);
+}
+
+TEST(Driver_run_update, second_update__reads_the_status_right_after_the_configuration) {
+  StartedBench bench;
+  bench.chip.registers[0x26] = 0x01;
+  bench.driver.run_update(1000);
+  ASSERT_GE(bench.chip.accesses.size(), 3u);
+  EXPECT_EQ(bench.chip.accesses[0].address, 0x20);
+  EXPECT_EQ(bench.chip.accesses[1].address, 0x24);
+  EXPECT_EQ(bench.chip.registers[0x26], 0x00);  // read in the same transfer, which clears it
+  EXPECT_EQ(bench.chip.accesses[2].address, 0x32);
 }
 
 TEST(Driver_run_update, first_update_after_boot__does_not_write_the_callers_speeds) {

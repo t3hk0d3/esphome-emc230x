@@ -32,6 +32,8 @@ class FakeChip : public RegisterBus {
                                              0x66, 0xF5, 0x00, 0x00, 0xF8, 0xFF, 0xFF, 0xF8};
       std::copy(power_on.begin(), power_on.end(), this->registers.begin() + base);
     }
+    this->applied_targets.fill(0x1FFF);
+    this->watchdog_speed_.fill(false);
   }
 
   bool read(uint8_t address, uint8_t *data, size_t length) override {
@@ -58,14 +60,41 @@ class FakeChip : public RegisterBus {
       if (rpm_mode || (ramp && this->ramp_is_stuck))
         return true;
     }
+    if (is_speed(address))
+      this->watchdog_speed_[(address >> 4) - 3] = false;
+    if (address >= 0x30 && address < 0x80) {
+      const uint8_t index = (address >> 4) - 3;
+      if ((address & 0x0F) == 0x02 && (value & 0x80))
+        this->watchdog_speed_[index] = false;
+      if ((address & 0x0F) == 0x0D)
+        this->applied_targets[index] = value << 5 | this->registers[address - 1] >> 3;
+    }
     this->registers[address] = value;
     return true;
   }
 
   static bool is_speed(uint8_t address) { return address >= 0x30 && address <= 0x70 && (address & 0x0F) == 0; }
 
-  /// What the fan gets, whatever the polarity.
+  bool is_in_rpm_mode(uint8_t channel) const { return this->registers[0x22 + channel * 0x10] & 0x80; }
+
+  /// The chip's watchdog expires: full speed until the next order for a channel, and RPM mode ends (4.11).
+  /// @param clears_rpm_mode whether the RPM mode bit also reads as 0 then, which the data sheet leaves open
+  void expire_watchdog(bool clears_rpm_mode) {
+    this->registers[0x24] |= 0x80;
+    this->watchdog_speed_.fill(true);
+    if (clears_rpm_mode) {
+      for (uint8_t base = 0x30; base <= 0x70; base += 0x10)
+        this->registers[base + 2] &= 0x7F;
+    }
+  }
+
+  /// What the fan gets, whatever the polarity. In RPM mode that is some reduced speed, or nothing without a target; the
+  /// speed register is ignored, and applies again afterwards.
   uint8_t effective_duty(uint8_t channel) const {
+    if (this->watchdog_speed_[channel - 1])
+      return 255;
+    if (this->is_in_rpm_mode(channel))
+      return this->applied_targets[channel - 1] >> 5 == 0xFF ? 0 : 102;
     const uint8_t setting = this->registers[0x20 + channel * 0x10];
     const bool inverted = this->registers[0x2A] & (1 << (channel - 1));
     return inverted ? 255 - setting : setting;
@@ -89,10 +118,11 @@ class FakeChip : public RegisterBus {
   }
 
   std::array<uint8_t, 256> registers{};
-  std::vector<Access> accesses;  // failed ones included
-  bool silent{false};            // every transfer fails
-  bool ramp_is_stuck{false};     // with the ramp on, the speed never changes
-  int not_stored{-1};            // writes to this address are acknowledged and lost
+  std::array<uint16_t, 5> applied_targets{};  // index 0 is channel 1; applied by writing the high byte
+  std::vector<Access> accesses;               // failed ones included
+  bool silent{false};                         // every transfer fails
+  bool ramp_is_stuck{false};                  // with the ramp on, the speed never changes
+  int not_stored{-1};                         // writes to this address are acknowledged and lost
 
  protected:
   bool transfer_(Access::Kind kind, uint8_t address, uint8_t value) {
@@ -100,6 +130,7 @@ class FakeChip : public RegisterBus {
     return this->transfers_++ != this->fail_at_ && !this->silent;
   }
 
+  std::array<bool, 5> watchdog_speed_{};  // full speed set by the watchdog
   size_t transfers_{0};
   size_t fail_at_{SIZE_MAX};
 };

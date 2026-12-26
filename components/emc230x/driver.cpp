@@ -110,14 +110,18 @@ bool Driver::start_sequence_() {
   const uint8_t base_123 = base << 4 | base << 2 | base;
 
   // The chip keeps its registers while the ESP32 restarts, so the order matters. If this is interrupted anywhere, the
-  // watchdog is already on. Then everything goes that could keep full speed from being full: RPM mode, in which the
-  // chip ignores speed writes, a ramp, inverted outputs. Only then does it make sense to write full speed.
-  if (!this->write_(REG_CONFIGURATION, configuration) ||
-      !this->write_all_channels_(REG_FAN_CONFIGURATION_1, configuration_1) ||
-      !this->write_all_channels_(REG_FAN_CONFIGURATION_2, configuration_2_no_ramp) ||
-      !this->write_(REG_PWM_POLARITY, 0) || !this->write_(REG_PWM_OUTPUT_TYPE, 0) ||
-      !this->write_all_channels_(REG_FAN_SETTING, DUTY_FULL))
+  // watchdog is already on. Then everything goes that could keep full speed from being full: inverted outputs, a ramp,
+  // and RPM mode, in which the chip ignores speed writes. When RPM mode ends, the chip falls back to the last speed it
+  // was given (4.1), so full speed follows at once, channel by channel.
+  if (!this->write_(REG_CONFIGURATION, configuration) || !this->write_(REG_PWM_POLARITY, 0) ||
+      !this->write_(REG_PWM_OUTPUT_TYPE, 0))
     return false;
+  for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
+    if (!this->write_(channel_register(channel, REG_FAN_CONFIGURATION_2), configuration_2_no_ramp) ||
+        !this->write_(channel_register(channel, REG_FAN_CONFIGURATION_1), configuration_1) ||
+        !this->write_(channel_register(channel, REG_FAN_SETTING), DUTY_FULL))
+      return false;
+  }
 
   if (!this->write_(REG_PWM_BASE_45, base_45) || !this->write_(REG_PWM_BASE_123, base_123) ||
       !this->write_all_channels_(REG_PWM_DIVIDE, 1) ||
@@ -147,18 +151,19 @@ bool Driver::normal_update_() {
   constexpr auto SETTINGS_LOST = Failure::Kind::SETTINGS_LOST;
   if (!this->check_(REG_CONFIGURATION, CONFIGURATION_MASK, this->configuration_(), SETTINGS_LOST))
     return false;
-  for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
-    if (this->is_in_use_(channel) && !this->check_(channel_register(channel, REG_FAN_CONFIGURATION_1), 0xFF,
-                                                   this->configuration_1_(), SETTINGS_LOST))
-      return false;
-  }
 
-  uint8_t status[2];  // chip status and stall status, both cleared by reading
+  uint8_t status[3];  // of the chip, stall and spin-up; all cleared by reading
   if (!this->read_(REG_FAN_STATUS, status, sizeof(status)))
     return false;
   if (status[0] & STATUS_WATCHDOG_EXPIRED)
     this->watchdog_expired_ = true;
   this->stalled_ = status[1];
+
+  for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
+    if (this->is_in_use_(channel) && !this->check_(channel_register(channel, REG_FAN_CONFIGURATION_1), 0xFF,
+                                                   this->configuration_1_(), SETTINGS_LOST))
+      return false;
+  }
 
   for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
     if (!this->is_in_use_(channel))
