@@ -81,7 +81,8 @@ class Driver {
   /// An update failed 3 s or more after the last one that returned OK. Retries are then at least 5 s apart.
   bool is_lost() const { return this->lost_; }
   uint32_t get_failed_transfers() const { return this->failed_transfers_; }
-  /// How often an update found that the chip had lost its settings.
+  /// How often an update found that the chip had lost its settings. A reset during a failure is not noticed, because
+  /// the start sequence that follows writes them again.
   uint32_t get_chip_resets() const { return this->chip_resets_; }
   /// True once after an update found that the chip's watchdog had expired.
   bool take_watchdog_expired();

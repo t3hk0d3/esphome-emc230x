@@ -56,7 +56,9 @@ binary_sensor:
     name: "Fan 1 Stall"
 ```
 
-`scan: false` matters: a bus scan touches the chip at every start, before the driver has put the fans in a safe state.
+`scan: false` matters: a bus scan touches the chip at every start, before the driver has put the fans in a safe state. ESPHome scans by default, so the component warns if you forget it.
+
+**With ESPHome's `fan:`, set `restore_mode: RESTORE_DEFAULT_ON` or `ALWAYS_ON`.** By default ESPHome switches a `fan:` off at every start, and the driver passes that on.
 
 Complete examples: [timer.yaml](examples/timer.yaml) and [on-request.yaml](examples/on-request.yaml).
 
@@ -86,10 +88,10 @@ All of them take `emc230x_id`.
 
 | Platform | Keys | Value |
 |---|---|---|
-| `output` | `id`, `channel` | A float output. A level that is not a number means full speed. |
+| `output` | `id`, `channel` | A float output. A level that is not a number means full speed. `inverted` and `power_supply` are refused, because they would undo full speed after a failure. |
 | `sensor`, `type: rpm` (default) | `channel` | RPM. 0: stopped or too slow to measure. Unknown: no reading. |
 | `sensor`, `type: failed_transfers` | | I2C transfers that failed since the start. |
-| `sensor`, `type: chip_resets` | | How often the chip had lost its settings, for example after a dip in its supply. |
+| `sensor`, `type: chip_resets` | | How often an update found that the chip had lost its settings, for example after a dip in its supply. A reset while transfers fail as well is not counted. |
 | `binary_sensor` | `channel` | The chip's own stall flag. |
 
 ## C++ interface
@@ -113,7 +115,7 @@ class EMC230xComponent : public PollingComponent, public i2c::I2CDevice {
   RpmReading get_rpm(uint8_t channel) const;
   bool is_stalled(uint8_t channel) const;
 
-  bool is_lost() const;                           // 3 s without an OK update
+  bool is_lost() const;                           // an update failed 3 s or more after the last OK
   uint32_t get_failed_transfers() const;
   uint32_t get_chip_resets() const;
 
@@ -129,7 +131,7 @@ Call `run_update()` about once a second, and only when your code has really deci
 |---|---|---|
 | `OK` | Readings are fresh, all speeds were written. | at your speeds |
 | `STARTED` | The start sequence worked. No readings yet. Expect this once after every start and after every failure. | at full speed until the next `OK` |
-| `FAILED` | A transfer failed, or the chip had lost its settings. | unchanged, or at full speed |
+| `FAILED` | A transfer failed, or the chip had lost its settings. | As they were. If the chip reset, at its power-on speed, which a resistor on the board sets and which can be 0. The next call that reaches the chip brings full speed. |
 | `WAITING` | No access. The chip is being left alone so that its watchdog can expire. | at full speed after 4 s |
 | `PAUSED` | No access, because of `set_paused(true)`. | at full speed after 4 s |
 

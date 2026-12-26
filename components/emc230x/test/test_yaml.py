@@ -96,6 +96,12 @@ sensor:
     name: "B 5"
 """
 
+POWER_SUPPLY = """
+power_supply:
+  id: supply
+  pin: 5
+"""
+
 NOT_IN_USE = "Channel 5 is not in the channels list of chip"
 CHANNELS_1_TO_4 = SMALLEST + "  channels: [1, 2, 3, 4]\n"
 
@@ -114,6 +120,7 @@ ACCEPTED = {
     "two_chips": TWO_CHIPS,
     "update_interval_3s": SMALLEST.replace("1s", "3s"),
     "update_interval_5s_watchdog_off": SMALLEST.replace("1s", "5s") + "  watchdog: false\n",
+    "bus_scan": SMALLEST,
     "ramp_time_0s": SMALLEST + "  ramp_time: 0s\n",
     "ramp_time_0.5s": SMALLEST + "  ramp_time: 0.5s\n",
     "ramp_time_25.5s": SMALLEST + "  ramp_time: 25.5s\n",
@@ -138,6 +145,11 @@ REFUSED = {
     "ramp_time_26s": (SMALLEST + "  ramp_time: 26s\n", "must be 0s, or 0.5s to 25.5s"),
     "pwm_frequency_25kHz": (SMALLEST + "  pwm_frequency: 25kHz\n", "must be 26kHz, 19.5kHz, 4.9kHz or 2.4kHz"),
     "output_channel_not_in_use": (platform("output", "id: pwm\n    channel: 5"), NOT_IN_USE),
+    "output_inverted": (platform("output", "id: pwm\n    channel: 1\n    inverted: true"), "would turn full speed into off"),
+    "output_power_supply": (
+        POWER_SUPPLY + platform("output", "id: pwm\n    channel: 1\n    power_supply: supply"),
+        "would be switched off when a level is missing",
+    ),
     "sensor_channel_not_in_use": (platform("sensor", "name: RPM\n    channel: 5"), NOT_IN_USE),
     "binary_sensor_channel_not_in_use": (platform("binary_sensor", "name: Stall\n    channel: 5"), NOT_IN_USE),
     "rpm_sensor_without_channel": (platform("sensor", "name: RPM"), "'channel' is a required option"),
@@ -151,7 +163,8 @@ REFUSED = {
 def run_esphome(folder: Path, yaml: str, *command: str) -> subprocess.CompletedProcess:
     """Runs without network, so that ESPHome cannot download anything."""
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "test.yaml").write_text(HEADER + yaml)
+    header = HEADER.replace("scan: false", "scan: true") if folder.name == "bus_scan" else HEADER
+    (folder / "test.yaml").write_text(header + yaml)
     return subprocess.run(
         ["unshare", "-rn", "esphome", *command, "test.yaml"],
         cwd=folder,
@@ -176,6 +189,14 @@ def checked(tmp_path_factory) -> dict[str, subprocess.CompletedProcess]:
 @pytest.mark.parametrize("name", ACCEPTED)
 def test_config__is_accepted(checked, name):
     assert checked[name].returncode == 0, checked[name].stdout
+
+
+def test_config__bus_scan_on__gives_a_warning(checked):
+    assert "Set 'scan: false'" in checked["bus_scan"].stdout
+
+
+def test_config__bus_scan_off__gives_no_warning(checked):
+    assert "Set 'scan: false'" not in checked["smallest"].stdout
 
 
 @pytest.mark.parametrize("name", REFUSED)

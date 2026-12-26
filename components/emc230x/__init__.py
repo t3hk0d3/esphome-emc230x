@@ -1,12 +1,24 @@
 """Microchip EMC230x I2C fan controllers."""
 
+import logging
+
 import esphome.codegen as cg
 from esphome.components import i2c
 import esphome.config_validation as cv
-from esphome.const import CONF_CHANNEL, CONF_CHANNELS, CONF_ID, CONF_MODEL, CONF_UPDATE_INTERVAL
+from esphome.const import (
+    CONF_CHANNEL,
+    CONF_CHANNELS,
+    CONF_I2C_ID,
+    CONF_ID,
+    CONF_MODEL,
+    CONF_SCAN,
+    CONF_UPDATE_INTERVAL,
+)
 from esphome.core import HexInt, TimePeriodMilliseconds
 import esphome.final_validate as fv
 from esphome.types import ConfigType
+
+_LOGGER = logging.getLogger(__name__)
 
 DEPENDENCIES = ["i2c"]
 MULTI_CONF = True
@@ -97,6 +109,24 @@ CONFIG_SCHEMA = cv.All(
     validate_interval,
 )
 
+
+def config_of(component_id) -> ConfigType:
+    full_config = fv.full_config.get()
+    return full_config.get_config_for_path(full_config.get_path_for_id(component_id)[:-1])
+
+
+def final_validate_bus(config: ConfigType) -> ConfigType:
+    if config_of(config[CONF_I2C_ID]).get(CONF_SCAN):
+        _LOGGER.warning(
+            "The I2C bus of %s is scanned at every start. That restarts the chip's watchdog before the fans are in a "
+            "safe state. Set 'scan: false'",
+            config[CONF_ID],
+        )
+    return config
+
+
+FINAL_VALIDATE_SCHEMA = final_validate_bus
+
 # For the platforms
 CHANNEL_SCHEMA = cv.Schema(
     {
@@ -110,10 +140,8 @@ def final_validate_channel(config: ConfigType) -> ConfigType:
     """Refuses a channel that is not in the chip's `channels`, because nothing would ever read or write it."""
     if CONF_CHANNEL not in config:
         return config
-    full_config = fv.full_config.get()
     chip_id = config[CONF_EMC230X_ID]
-    chip = full_config.get_config_for_path(full_config.get_path_for_id(chip_id)[:-1])
-    if config[CONF_CHANNEL] not in chip[CONF_CHANNELS]:
+    if config[CONF_CHANNEL] not in config_of(chip_id)[CONF_CHANNELS]:
         raise cv.Invalid(
             f"Channel {config[CONF_CHANNEL]} is not in the channels list of {chip_id}",
             path=[CONF_CHANNEL],

@@ -31,7 +31,9 @@ emc230x:
   address: 0x4D
   update_interval: 1s
 
-# For fan:, climate: or your own automations. A channel runs at full speed until something sets its output.
+# For fan:, climate: or your own automations. A channel runs at full speed until something sets its output, and a fan:
+# does that at every start: by default ESPHome starts it switched off. Give it restore_mode: RESTORE_DEFAULT_ON or
+# ALWAYS_ON.
 output:
   - platform: emc230x
     emc230x_id: fan_chip

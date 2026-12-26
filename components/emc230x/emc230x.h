@@ -50,10 +50,11 @@ class EMC230xComponent final : public PollingComponent, public i2c::I2CDevice {
   RpmReading get_rpm(uint8_t channel) const { return this->driver_.get_rpm(channel); }
   bool is_stalled(uint8_t channel) const { return this->driver_.is_stalled(channel); }
 
-  /// 3 s without an OK update. The chip is then left alone for 5 s after every failed attempt.
+  /// An update failed 3 s or more after the last OK. The chip is then left alone for 5 s after every failed attempt.
   bool is_lost() const { return this->driver_.is_lost(); }
   uint32_t get_failed_transfers() const { return this->driver_.get_failed_transfers(); }
-  /// How often the chip had lost its settings, since boot.
+  /// How often an update found that the chip had lost its settings, since boot. A reset during a failure is not
+  /// noticed.
   uint32_t get_chip_resets() const { return this->driver_.get_chip_resets(); }
 
   // For tests on the bench; a restart returns to the YAML values. The first two take effect with the next update, which
