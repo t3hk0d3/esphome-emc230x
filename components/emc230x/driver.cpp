@@ -2,19 +2,35 @@
 
 namespace esphome::emc230x {
 
-UpdateResult Driver::run_update(uint32_t /*now_ms*/) {
+UpdateResult Driver::run_update(uint32_t now_ms) {
   if (this->paused_)
     return UpdateResult::PAUSED;
+  if (!this->attempted_) {
+    this->attempted_ = true;
+    this->last_ok_ms_ = now_ms;
+  }
+  // Every access restarts the chip's watchdog, so a chip that does not take orders must be left alone for it to expire.
+  // Times are compared as unsigned differences, which survive the wrap of the clock.
+  if (this->lost_ && this->last_attempt_failed_ && now_ms - this->last_attempt_ms_ < RETRY_PAUSE_MS)
+    return UpdateResult::WAITING;
 
+  this->last_attempt_ms_ = now_ms;
   this->clear_readings_();
   const bool start = this->start_is_due_;
-  if (!(start ? this->start_sequence_() : this->normal_update_())) {
+  this->last_attempt_failed_ = !(start ? this->start_sequence_() : this->normal_update_());
+  this->start_is_due_ = this->last_attempt_failed_;
+
+  if (this->last_attempt_failed_) {
     this->clear_readings_();
-    this->start_is_due_ = true;
+    if (now_ms - this->last_ok_ms_ >= LOST_AFTER_MS)
+      this->lost_ = true;
     return UpdateResult::FAILED;
   }
-  this->start_is_due_ = false;
-  return start ? UpdateResult::STARTED : UpdateResult::OK;
+  if (start)
+    return UpdateResult::STARTED;  // not yet a sign of a healthy chip: it may be resetting again and again
+  this->last_ok_ms_ = now_ms;
+  this->lost_ = false;
+  return UpdateResult::OK;
 }
 
 bool Driver::set_duty(uint8_t channel, uint8_t duty) {

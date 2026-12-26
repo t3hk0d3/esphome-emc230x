@@ -519,3 +519,136 @@ TEST(Driver_set_paused, resumed_with_a_healthy_chip__returns_ok) {
   bench.driver.set_paused(false);
   EXPECT_EQ(bench.driver.run_update(60000), UpdateResult::OK);
 }
+
+// --- is_lost, run_update: lost chip ---
+
+namespace {
+
+/// Last OK at `last_ok`, then silence: failed updates 1, 2 and 3 s later. The access list is empty.
+struct LostBench : Bench {
+  explicit LostBench(uint32_t last_ok = 1000) {
+    this->driver.run_update(last_ok - 1000);
+    EXPECT_EQ(this->driver.run_update(last_ok), UpdateResult::OK);
+    this->chip.silent = true;
+    for (uint32_t seconds = 1; seconds <= 3; seconds++) {
+      this->last_attempt = last_ok + seconds * 1000;
+      EXPECT_EQ(this->driver.run_update(this->last_attempt), UpdateResult::FAILED);
+    }
+    EXPECT_TRUE(this->driver.is_lost());
+    this->chip.accesses.clear();
+  }
+
+  uint32_t last_attempt;
+};
+
+}  // namespace
+
+TEST(Driver_is_lost, after_boot_and_after_good_updates__is_false) {
+  Bench bench;
+  EXPECT_FALSE(bench.driver.is_lost());
+  bench.driver.run_update(0);
+  EXPECT_FALSE(bench.driver.is_lost());
+  bench.driver.run_update(1000);
+  EXPECT_FALSE(bench.driver.is_lost());
+}
+
+TEST(Driver_is_lost, failing_for_less_than_3_s__is_false_and_every_call_tries_again) {
+  StartedBench bench;
+  bench.driver.run_update(1000);
+  bench.chip.silent = true;
+  for (uint32_t now : {2000, 3000, 3999}) {
+    bench.chip.accesses.clear();
+    EXPECT_EQ(bench.driver.run_update(now), UpdateResult::FAILED);
+    EXPECT_EQ(bench.chip.accesses.size(), 1u);
+    EXPECT_FALSE(bench.driver.is_lost());
+  }
+}
+
+TEST(Driver_is_lost, update_fails_3_s_after_the_last_ok__is_true) {
+  StartedBench bench;
+  bench.driver.run_update(1000);
+  bench.chip.silent = true;
+  bench.driver.run_update(4000);
+  EXPECT_TRUE(bench.driver.is_lost());
+}
+
+TEST(Driver_is_lost, no_success_for_3_s_since_boot__is_true) {
+  Bench bench;
+  bench.chip.silent = true;
+  for (uint32_t now : {50000, 51000, 52000}) {
+    bench.driver.run_update(now);
+    EXPECT_FALSE(bench.driver.is_lost()) << now;
+  }
+  bench.driver.run_update(53000);
+  EXPECT_TRUE(bench.driver.is_lost());
+}
+
+TEST(Driver_is_lost, chip_resets_after_every_start__is_true_after_3_s) {
+  Bench bench;
+  for (uint32_t now : {0, 2000}) {
+    EXPECT_EQ(bench.driver.run_update(now), UpdateResult::STARTED);
+    EXPECT_FALSE(bench.driver.is_lost());
+    bench.chip.reset();
+    EXPECT_EQ(bench.driver.run_update(now + 1000), UpdateResult::FAILED);
+  }
+  EXPECT_TRUE(bench.driver.is_lost());
+}
+
+TEST(Driver_run_update, lost_and_less_than_5_s_since_the_last_access__makes_no_access) {
+  LostBench bench;
+  for (uint32_t pause : {1, 1000, 4999}) {
+    EXPECT_EQ(bench.driver.run_update(bench.last_attempt + pause), UpdateResult::WAITING) << pause;
+    EXPECT_TRUE(bench.chip.accesses.empty()) << pause;
+  }
+}
+
+TEST(Driver_run_update, lost_and_still_silent_after_5_s__tries_once_and_waits_again) {
+  LostBench bench;
+  EXPECT_EQ(bench.driver.run_update(bench.last_attempt + 5000), UpdateResult::FAILED);
+  EXPECT_EQ(bench.chip.accesses.size(), 1u);
+  EXPECT_EQ(bench.driver.run_update(bench.last_attempt + 9999), UpdateResult::WAITING);
+  EXPECT_EQ(bench.driver.run_update(bench.last_attempt + 10000), UpdateResult::FAILED);
+  EXPECT_TRUE(bench.driver.is_lost());
+}
+
+TEST(Driver_run_update, lost_chip_answers_again__is_back_after_a_full_update) {
+  LostBench bench;
+  bench.chip.silent = false;
+  EXPECT_EQ(bench.driver.run_update(bench.last_attempt + 5000), UpdateResult::STARTED);
+  EXPECT_TRUE(bench.driver.is_lost());
+  EXPECT_EQ(bench.driver.run_update(bench.last_attempt + 6000), UpdateResult::OK);
+  EXPECT_FALSE(bench.driver.is_lost());
+}
+
+TEST(Driver_run_update, healthy_chip_and_caller_silent_for_60_s__returns_ok) {
+  StartedBench bench;
+  bench.driver.run_update(1000);
+  EXPECT_EQ(bench.driver.run_update(61000), UpdateResult::OK);
+  EXPECT_FALSE(bench.driver.is_lost());
+}
+
+TEST(Driver_run_update, setting_changed_while_lost__still_waits) {
+  LostBench bench;
+  bench.driver.set_tach_edges(5);
+  bench.driver.set_watchdog(false);
+  EXPECT_EQ(bench.driver.run_update(bench.last_attempt + 4999), UpdateResult::WAITING);
+  EXPECT_TRUE(bench.chip.accesses.empty());
+}
+
+TEST(Driver_run_update, clock_wraps_with_a_healthy_chip__stays_ok) {
+  Bench bench;
+  const uint32_t before_the_wrap = UINT32_MAX - 1500;
+  EXPECT_EQ(bench.driver.run_update(before_the_wrap), UpdateResult::STARTED);
+  EXPECT_EQ(bench.driver.run_update(before_the_wrap + 1000), UpdateResult::OK);
+  EXPECT_EQ(bench.driver.run_update(before_the_wrap + 2000), UpdateResult::OK);
+  bench.chip.fail_transfer(0);
+  EXPECT_EQ(bench.driver.run_update(before_the_wrap + 3000), UpdateResult::FAILED);
+  EXPECT_FALSE(bench.driver.is_lost());
+}
+
+TEST(Driver_run_update, clock_wraps_with_a_lost_chip__tries_again_after_5_s) {
+  LostBench bench(UINT32_MAX - 3500);
+  EXPECT_EQ(bench.driver.run_update(bench.last_attempt + 100), UpdateResult::WAITING);  // before the wrap
+  EXPECT_EQ(bench.driver.run_update(bench.last_attempt + 4999), UpdateResult::WAITING);
+  EXPECT_EQ(bench.driver.run_update(bench.last_attempt + 5000), UpdateResult::FAILED);
+}

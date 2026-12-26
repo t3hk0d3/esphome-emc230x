@@ -30,6 +30,10 @@ enum class UpdateResult : uint8_t {
 
 constexpr uint8_t MAX_CHANNELS = 5;
 
+constexpr uint32_t LOST_AFTER_MS = 3000;
+/// Longer than the 4 s after which the chip's watchdog sets full speed (4.11).
+constexpr uint32_t RETRY_PAUSE_MS = 5000;
+
 struct Settings {
   uint8_t channel_count{MAX_CHANNELS};
   uint8_t channels_in_use{CHANNELS_MASK};  // bit n-1 is channel n
@@ -74,6 +78,8 @@ class Driver {
   RpmReading get_rpm(uint8_t channel) const;
   bool is_stalled(uint8_t channel) const;
 
+  /// An update failed 3 s or more after the last one that returned OK. Retries are then at least 5 s apart.
+  bool is_lost() const { return this->lost_; }
   uint32_t get_failed_transfers() const { return this->failed_transfers_; }
   /// How often an update found that the chip had lost its settings.
   uint32_t get_chip_resets() const { return this->chip_resets_; }
@@ -106,6 +112,11 @@ class Driver {
 
   uint32_t failed_transfers_{0};
   uint32_t chip_resets_{0};
+  uint32_t last_ok_ms_{0};  // or the first attempt since boot
+  uint32_t last_attempt_ms_{0};
+  bool attempted_{false};
+  bool last_attempt_failed_{false};
+  bool lost_{false};
   bool start_is_due_{true};
   bool paused_{false};
   bool watchdog_expired_{false};
