@@ -1,11 +1,12 @@
-# All checks. Nothing here needs a board or the network.
+# All checks. Nothing here needs a board or the network. `make -j test lint` runs them side by side.
 
 COMPONENT := components/emc230x
 TEST := $(COMPONENT)/test
 BUILD := build
-# The core: no ESPHome includes, so it builds on the PC.
-CORE := $(wildcard $(COMPONENT)/registers.cpp $(COMPONENT)/driver.cpp)
-CXXFLAGS := -std=c++20 -g -Wall -Wextra -Werror -fsanitize=address,undefined
+# The core has no ESPHome includes, so it builds on the PC.
+SOURCES := $(COMPONENT)/registers.cpp $(COMPONENT)/driver.cpp $(wildcard $(TEST)/*.cpp)
+OBJECTS := $(SOURCES:%.cpp=$(BUILD)/%.o)
+CXXFLAGS := -std=c++20 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I$(COMPONENT) -MMD -MP
 FORMATTED := $(shell find $(COMPONENT) -name '*.h' -o -name '*.cpp')
 EXAMPLES := examples/timer.yaml examples/on-request.yaml
 
@@ -16,9 +17,14 @@ test: test-cpp test-yaml
 test-cpp: $(BUILD)/tests
 	$(BUILD)/tests --gtest_brief=1
 
-$(BUILD)/tests: $(wildcard $(TEST)/*.cpp $(TEST)/*.h $(COMPONENT)/*.h) $(CORE)
-	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -I$(COMPONENT) $(wildcard $(TEST)/*.cpp) $(CORE) -lgtest -lgtest_main -o $@
+$(BUILD)/tests: $(OBJECTS)
+	$(CXX) $(CXXFLAGS) $^ -lgtest -lgtest_main -o $@
+
+$(BUILD)/%.o: %.cpp
+	mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+-include $(OBJECTS:.o=.d)
 
 test-yaml:
 	python3 -m pytest -q -p no:cacheprovider $(TEST)
