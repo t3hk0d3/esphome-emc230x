@@ -31,6 +31,7 @@ CONF_TACH_MULTIPLIER = "tach_multiplier"
 CONF_RAMP_TIME = "ramp_time"
 CONF_NOISE_FILTER = "noise_filter"
 CONF_FAN_ALERTS = "fan_alerts"
+CONF_MIN_DRIVE = "min_drive"
 
 emc230x_ns = cg.esphome_ns.namespace("emc230x")
 EMC230xComponent = emc230x_ns.class_("EMC230xComponent", cg.PollingComponent, i2c.I2CDevice)
@@ -75,6 +76,13 @@ def validate_ramp_time(value) -> TimePeriodMilliseconds:
     return ramp_time
 
 
+def validate_min_drive(value) -> float:
+    min_drive = cv.unbounded_possibly_negative_percentage(value)
+    if not 0.1 <= min_drive <= 1.0:
+        raise cv.Invalid("The minimum drive must be 10% to 100%")
+    return min_drive
+
+
 def validate_interval(config: ConfigType) -> ConfigType:
     interval = config[CONF_UPDATE_INTERVAL]
     # "never" is the largest interval there is, but then someone else runs the updates.
@@ -100,6 +108,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_RAMP_TIME, default="0s"): validate_ramp_time,
             cv.Optional(CONF_NOISE_FILTER, default=True): cv.boolean,
             cv.Optional(CONF_FAN_ALERTS, default=False): cv.boolean,
+            cv.Optional(CONF_MIN_DRIVE, default="20%"): validate_min_drive,
         }
     )
     # No default interval on purpose: with a timer, the chip's watchdog is fed even when the code that sets the speeds
@@ -161,6 +170,7 @@ async def to_code(config: ConfigType) -> None:
         ("ramp_time_ms", config[CONF_RAMP_TIME].total_milliseconds),
         ("noise_filter", config[CONF_NOISE_FILTER]),
         ("fan_alerts", config[CONF_FAN_ALERTS]),
+        ("min_drive", round(config[CONF_MIN_DRIVE] * 255)),
     )
     var = cg.new_Pvariable(config[CONF_ID], settings)
     await cg.register_component(var, config)

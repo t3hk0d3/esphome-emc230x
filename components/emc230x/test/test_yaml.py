@@ -48,6 +48,7 @@ emc230x:
   ramp_time: 0.8s
   noise_filter: false
   fan_alerts: true
+  min_drive: 10%
 output:
   - platform: emc230x
     emc230x_id: chip
@@ -71,6 +72,17 @@ binary_sensor:
     emc230x_id: chip
     channel: 2
     name: "Fan 2 Stall"
+number:
+  - platform: emc230x
+    emc230x_id: chip
+    id: target_3
+    channel: 3
+    name: "Fan 3 Target"
+    min_value: 1200
+    max_value: 4000
+    step: 50
+    initial_value: 2000
+    restore_value: true
 """
 
 TWO_CHIPS = """
@@ -85,6 +97,18 @@ emc230x:
     address: 0x4C
     update_interval: 2s
     channels: [5]
+    min_drive: 100%
+number:
+  - platform: emc230x
+    emc230x_id: chip_a
+    id: target_a
+    channel: 1
+    name: "A 1 Target"
+  - platform: emc230x
+    emc230x_id: chip_b
+    id: target_b
+    channel: 5
+    name: "B 5 Target"
 sensor:
   - platform: emc230x
     emc230x_id: chip_a
@@ -124,6 +148,13 @@ ACCEPTED = {
     "ramp_time_0s": SMALLEST + "  ramp_time: 0s\n",
     "ramp_time_0.5s": SMALLEST + "  ramp_time: 0.5s\n",
     "ramp_time_25.5s": SMALLEST + "  ramp_time: 25.5s\n",
+    "min_drive_10%": SMALLEST + "  min_drive: 10%\n",
+    "min_drive_100%": SMALLEST + "  min_drive: 100%\n",
+    "number_only_channel": platform("number", "name: Target\n    channel: 1"),
+    "number_restore_without_initial_value": platform("number", "name: Target\n    channel: 1\n    restore_value: true"),
+    "number_multiplier_8_with_max_value": platform("number", "name: Target\n    channel: 1\n    max_value: 8000").replace(
+        "number:", "  tach_multiplier: 8\nnumber:"
+    ),
     "pwm_frequency_4.9kHz": SMALLEST + "  pwm_frequency: 4.9kHz\n",
     "pwm_frequency_2.4kHz": SMALLEST + "  pwm_frequency: 2.4kHz\n",
 }
@@ -144,6 +175,35 @@ REFUSED = {
     "ramp_time_0.3s": (SMALLEST + "  ramp_time: 0.3s\n", "must be 0s, or 0.5s to 25.5s"),
     "ramp_time_26s": (SMALLEST + "  ramp_time: 26s\n", "must be 0s, or 0.5s to 25.5s"),
     "pwm_frequency_25kHz": (SMALLEST + "  pwm_frequency: 25kHz\n", "must be 26kHz, 19.5kHz, 4.9kHz or 2.4kHz"),
+    "min_drive_5%": (SMALLEST + "  min_drive: 5%\n", "The minimum drive must be 10% to 100%"),
+    "min_drive_101%": (SMALLEST + "  min_drive: 101%\n", "The minimum drive must be 10% to 100%"),
+    "number_without_channel": (platform("number", "name: Target"), "'channel' is a required option"),
+    "number_channel_not_in_use": (platform("number", "name: Target\n    channel: 5"), NOT_IN_USE),
+    "number_min_value_too_low": (
+        platform("number", "name: Target\n    channel: 1\n    min_value: 550"),
+        "The lowest target of chip is 559 RPM",
+    ),
+    "number_max_value_equal_to_min_value": (
+        platform("number", "name: Target\n    channel: 1\n    min_value: 900\n    max_value: 900"),
+        "max_value (900 RPM) must be above min_value (900 RPM)",
+    ),
+    "number_max_value_above_16000": (
+        platform("number", "name: Target\n    channel: 1\n    max_value: 16001"),
+        "value must be at most 16000",
+    ),
+    "number_multiplier_8_without_max_value": (
+        platform("number", "name: Target\n    channel: 1").replace("number:", "  tach_multiplier: 8\nnumber:"),
+        "max_value (3000 RPM) must be above min_value (4470 RPM). Set a higher max_value",
+    ),
+    "number_initial_value_too_low": (
+        platform("number", "name: Target\n    channel: 1\n    initial_value: 500"),
+        "initial_value must be from 560 to 3000 RPM",
+    ),
+    "number_initial_value_too_high": (
+        platform("number", "name: Target\n    channel: 1\n    initial_value: 3001"),
+        "initial_value must be from 560 to 3000 RPM",
+    ),
+    "number_step_0": (platform("number", "name: Target\n    channel: 1\n    step: 0"), "value must be higher than 0"),
     "output_channel_not_in_use": (platform("output", "id: pwm\n    channel: 5"), NOT_IN_USE),
     "output_inverted": (platform("output", "id: pwm\n    channel: 1\n    inverted: true"), "would turn full speed into off"),
     "output_power_supply": (
@@ -234,12 +294,19 @@ def generated(tmp_path_factory) -> dict[str, str]:
         ".ramp_time_ms = 800",
         ".noise_filter = false",
         ".fan_alerts = true",
+        ".min_drive = 26",
         "chip->set_update_interval(4294967295UL)",
         "chip->set_i2c_address(0x4D)",
         "chip->set_rpm_sensor(2, ",
         "chip->set_stall_binary_sensor(2, ",
         "chip->set_failed_transfers_sensor(",
         "chip->set_chip_resets_sensor(",
+        "EMC230xNumber(chip, 3)",
+        "target_3->traits.set_min_value(1200.0f)",
+        "target_3->traits.set_max_value(4000.0f)",
+        "target_3->traits.set_step(50.0f)",
+        "target_3->set_initial_value(2000.0f)",
+        "target_3->set_restore_value(true)",
     ],
 )
 def test_generated_code__passes_all_keys_on(generated, expected):
@@ -255,6 +322,12 @@ def test_generated_code__passes_all_keys_on(generated, expected):
         ".channels_in_use = 0x10",
         "chip_a->set_rpm_sensor(1, ",
         "chip_b->set_rpm_sensor(5, ",
+        ".min_drive = 51",
+        ".min_drive = 255",
+        "target_a->traits.set_min_value(280.0f)",
+        "target_a->traits.set_max_value(3000.0f)",
+        "target_a->traits.set_step(10.0f)",
+        "target_b->traits.set_min_value(560.0f)",
     ],
 )
 def test_generated_code__keeps_two_chips_apart(generated, expected):

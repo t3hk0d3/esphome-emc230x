@@ -23,6 +23,20 @@ void EMC230xComponent::set_duty(uint8_t channel, uint8_t duty) {
     ESP_LOGE(TAG, "Channel %u is not in use, speed ignored", channel);
 }
 
+void EMC230xComponent::set_target_rpm(uint8_t channel, float rpm) {
+  switch (this->driver_.set_target_rpm(channel, rpm)) {
+    case TargetResult::ACCEPTED:
+      break;
+    case TargetResult::REFUSED:
+      ESP_LOGE(TAG, "Channel %u: target of %.0f RPM ignored. The channel is not in use, or the speed is too low",
+               channel, rpm);
+      break;
+    case TargetResult::FULL_SPEED:
+      ESP_LOGE(TAG, "Channel %u: %.0f RPM is not a possible target, full speed instead", channel, rpm);
+      break;
+  }
+}
+
 void EMC230xComponent::set_watchdog(bool enabled) {
   ESP_LOGI(TAG, "Watchdog %s from the next update", enabled ? "on" : "off");
   this->driver_.set_watchdog(enabled);
@@ -47,6 +61,16 @@ void EMC230xComponent::set_paused(bool paused) {
 void EMC230xComponent::log_result_(UpdateResult result, bool was_lost) {
   if (this->driver_.take_watchdog_expired())
     ESP_LOGW(TAG, "The chip's watchdog had expired: all fans were at full speed");
+
+  const uint8_t lost_tach_signals = this->driver_.take_lost_tach_signals();
+  for (uint8_t channel = 1; channel <= MAX_CHANNELS; channel++) {
+    if (lost_tach_signals & (1 << (channel - 1))) {
+      ESP_LOGW(TAG,
+               "Channel %u: tach signal lost while the chip held a target. Full speed for 5 minutes, then another try. "
+               "Check the tach wire. If the fan had stopped, raise min_drive",
+               channel);
+    }
+  }
 
   if (result == UpdateResult::FAILED && !this->failing_) {
     const Failure &failure = this->driver_.last_failure();
@@ -108,20 +132,21 @@ void EMC230xComponent::publish_() {
 void EMC230xComponent::dump_config() {
   static const char *const PWM_FREQUENCIES[] = {"26 kHz", "19.5 kHz", "4.9 kHz", "2.4 kHz"};
   const Settings &settings = this->settings_;
-  ESP_LOGCONFIG(TAG,
-                "EMC230x:\n"
-                "  Channels: %u, in use: 0x%02X (bit 0 is channel 1)\n"
-                "  Watchdog: %s\n"
-                "  PWM frequency: %s\n"
-                "  Tach: %u edges, multiplier %u, lowest speed %.0f RPM\n"
-                "  Ramp time: %u ms\n"
-                "  Noise filter: %s\n"
-                "  Fan alerts: %s",
-                settings.channel_count, settings.channels_in_use, ONOFF(settings.watchdog),
-                PWM_FREQUENCIES[static_cast<uint8_t>(settings.pwm_frequency)], settings.tach_edges,
-                settings.tach_multiplier,
-                rpm_from_count(MAX_TURNING_COUNT, settings.tach_edges, settings.tach_multiplier).rpm,
-                settings.ramp_time_ms, ONOFF(settings.noise_filter), ONOFF(settings.fan_alerts));
+  ESP_LOGCONFIG(
+      TAG,
+      "EMC230x:\n"
+      "  Channels: %u, in use: 0x%02X (bit 0 is channel 1)\n"
+      "  Watchdog: %s\n"
+      "  PWM frequency: %s\n"
+      "  Tach: %u edges, multiplier %u, lowest speed %.0f RPM\n"
+      "  Ramp time: %u ms\n"
+      "  Noise filter: %s\n"
+      "  Fan alerts: %s\n"
+      "  Minimum drive for targets: %.0f %%",
+      settings.channel_count, settings.channels_in_use, ONOFF(settings.watchdog),
+      PWM_FREQUENCIES[static_cast<uint8_t>(settings.pwm_frequency)], settings.tach_edges, settings.tach_multiplier,
+      rpm_from_count(MAX_TURNING_COUNT, settings.tach_edges, settings.tach_multiplier).rpm, settings.ramp_time_ms,
+      ONOFF(settings.noise_filter), ONOFF(settings.fan_alerts), settings.min_drive / 2.55f);
   LOG_I2C_DEVICE(this);
   LOG_UPDATE_INTERVAL(this);
 }
