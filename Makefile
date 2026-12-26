@@ -8,7 +8,7 @@ SOURCES := $(COMPONENT)/registers.cpp $(COMPONENT)/tach_monitor.cpp $(COMPONENT)
 OBJECTS := $(SOURCES:%.cpp=$(BUILD)/%.o)
 CXXFLAGS := -std=c++20 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I$(COMPONENT) -MMD -MP
 FORMATTED := $(shell find $(COMPONENT) -name '*.h' -o -name '*.cpp')
-EXAMPLES := examples/timer.yaml examples/on-request.yaml
+EXAMPLES := examples/timer.yaml examples/on-request.yaml examples/rpm.yaml
 
 .PHONY: test test-cpp test-yaml lint compile
 

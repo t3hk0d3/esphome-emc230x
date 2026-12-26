@@ -840,6 +840,17 @@ TEST(Driver_run_update, handed_over_and_an_update_fails__starts_and_hands_over_a
   EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
 }
 
+TEST(Driver_run_update, handed_over_and_an_update_fails_and_a_new_percentage__writes_only_the_percentage) {
+  HandedOverBench bench;
+  bench.chip.fail_transfer(0);
+  bench.update();
+  bench.driver.set_duty(2, 77);
+  EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+  EXPECT_EQ(bench.chip.registers[0x43], 0x68);
+  EXPECT_EQ(bench.update(), UpdateResult::OK);
+  EXPECT_EQ(writes_to_channel(bench.chip, 2), (Writes{{0x40, 77}}));
+}
+
 TEST(Driver_run_update, handed_over_and_the_watchdog_expired__goes_to_full_speed_and_is_handed_over_again) {
   for (bool clears_rpm_mode : {true, false}) {
     SCOPED_TRACE(clears_rpm_mode);
@@ -1005,6 +1016,21 @@ TEST(Driver_run_update, handed_over_again_after_5_minutes__starts_with_a_new_epi
   TakenBackBench bench;
   bench.counts[1] = 1500;
   bench.update(300000);
+  ASSERT_TRUE(bench.driver.is_rpm_controlled(2));
+  bench.counts[1] = 8191;
+  bench.update();
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+}
+
+TEST(Driver_run_update, signal_was_bad_before_the_handover__starts_with_a_new_episode) {
+  TurningBench bench;
+  bench.driver.set_duty(2, 77);
+  bench.counts[1] = 8191;
+  for (int seconds = 0; seconds < 10; seconds++)
+    bench.update();
+  bench.counts[1] = 1500;
+  bench.driver.set_target_rpm(2, 1000.0f);
+  bench.update();
   ASSERT_TRUE(bench.driver.is_rpm_controlled(2));
   bench.counts[1] = 8191;
   bench.update();

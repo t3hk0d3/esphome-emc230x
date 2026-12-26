@@ -61,7 +61,39 @@ binary_sensor:
 
 **With ESPHome's `fan:`, set `restore_mode: RESTORE_DEFAULT_ON` or `ALWAYS_ON`.** By default ESPHome switches a `fan:` off at every start, and the driver passes that on.
 
-Complete examples: [timer.yaml](examples/timer.yaml) and [on-request.yaml](examples/on-request.yaml).
+Complete examples: [timer.yaml](examples/timer.yaml), [on-request.yaml](examples/on-request.yaml) and, for target speeds, [rpm.yaml](examples/rpm.yaml).
+
+## Target speeds (experimental)
+
+Instead of a percentage, a channel can get a speed in RPM, and the chip then holds that speed by itself:
+
+```yaml
+number:
+  - platform: emc230x
+    emc230x_id: fan_chip
+    channel: 1
+    name: "Fan 1 Target"
+    max_value: 2000
+```
+
+**Experimental** means: no fan has been held at a speed by this driver yet. How steadily the chip does it, and what it does without a tach signal, has only been read in the data sheet. See [Open questions](#open-questions).
+
+- **Until there is a target,** the fan runs at full speed. After a start that is until something sets the number, unless it has `initial_value` or `restore_value`.
+- **The chip takes over only a fan that has just been measured turning.** A fan that stands still or turns too slowly to be measured therefore runs at full speed for an update or two first.
+- **Without a valid tach signal** the driver takes the fan back to full speed: after about 5 s, or 15 s if the reading freezes. A fan that stalls and restarts again and again is taken back too. It stays at full speed for 5 minutes, whatever targets are set, and then the chip gets another try. A percentage works at any time.
+- **If the updates stop,** the chip's watchdog ends the speed control and sets full speed, as for percentages.
+- **Percentages and targets** can be mixed on one chip. On one channel the last one set wins, so do not give a channel both an `output` and a `number`.
+
+The lowest target is 280 RPM with `tach_edges: 3` and 559 RPM with 5, times the multiplier. That is about 10 % above the lowest speed the chip can measure.
+
+What to watch out for:
+
+- **A false tach signal that looks like a turning fan,** such as steady noise on an open wire, cannot be recognised. The chip then slows the fan down to `min_drive`.
+- **A fan that stops at `min_drive`** needs a higher one. The driver takes such a fan back to full speed and logs a warning.
+- **With `watchdog: false`** nothing ends the speed control when the updates stop, and nobody checks the tach signal any more.
+- **`ramp_time`** applies to percentages only.
+- **`number.set` with a value outside the limits,** or one that is not a number, is dropped by ESPHome before the driver sees it, and the old target stays. For calculated targets use `set_target_rpm()`, which gives full speed for a value that is not a number.
+- **The stall flag** can come and go while the chip tries to restart a fan.
 
 ## YAML keys
 
@@ -79,6 +111,7 @@ Complete examples: [timer.yaml](examples/timer.yaml) and [on-request.yaml](examp
 | `tach_multiplier` | 1, 2, 4, 8 | 1 | The chip's range setting. Higher values measure fast fans more finely and slow ones not at all. |
 | `ramp_time` | `0s`, or `0.5s` to `25.5s` | `0s` (off) | Longest time for a change from 0 to 100 %. |
 | `noise_filter` | true, false | true | The chip's filter on the tach inputs. |
+| `min_drive` | `10%` to `100%` | `20%` | The lowest percentage the chip may use to hold a target speed. No effect on percentages you set. |
 | `fan_alerts` | true, false | false | A stall on a channel in use pulls the ALERT pin low. An expired watchdog does so in either case. |
 
 RPM readings assume two-pole fans, which nearly all PC fans are. The lowest speed that can be measured is 251 RPM with 3 edges and 502 RPM with 5, times the multiplier.
@@ -90,10 +123,24 @@ All of them take `emc230x_id`.
 | Platform | Keys | Value |
 |---|---|---|
 | `output` | `id`, `channel` | A float output. A level that is not a number means full speed. `inverted` and `power_supply` are refused, because they would undo full speed after a failure. |
+| `number` | `channel`, `min_value`, `max_value`, `step`, `initial_value`, `restore_value` | The target speed in RPM; see below. |
 | `sensor`, `type: rpm` (default) | `channel` | RPM. 0: stopped or too slow to measure. Unknown: no reading. |
 | `sensor`, `type: failed_transfers` | | I2C transfers that failed since the start. |
 | `sensor`, `type: chip_resets` | | How often an update found that the chip had lost its settings, for example after a dip in its supply. A reset while transfers fail as well is not counted. |
 | `binary_sensor` | `channel` | The chip's own stall flag. |
+
+Keys of the `number`:
+
+| Key | Values | Default |
+|---|---|---|
+| `channel` | one of the chip's `channels` | required |
+| `min_value` | RPM, not below the lowest target | the lowest target, rounded up to a multiple of `step` |
+| `max_value` | RPM, above `min_value`, at most 16000 | 3000 |
+| `step` | RPM | 10 |
+| `initial_value` | RPM, from `min_value` to `max_value` | none |
+| `restore_value` | true, false: use the last target again after a restart, if it is still within the limits | false |
+
+The number shows the last target that was set through it. It does not follow `set_target_rpm()`, `set_duty()` or an `output`.
 
 ## C++ interface
 
@@ -110,19 +157,21 @@ struct RpmReading {
 
 class EMC230xComponent : public PollingComponent, public i2c::I2CDevice {
  public:
-  UpdateResult run_update();                      // the only call that accesses the chip
+  UpdateResult run_update();                        // the only call that accesses the chip
 
-  void set_duty(uint8_t channel, uint8_t duty);   // 0-255, sent with the next update
+  void set_duty(uint8_t channel, uint8_t duty);     // 0-255, sent with the next update
+  void set_target_rpm(uint8_t channel, float rpm);  // the chip holds this speed, from the next update
+  bool is_rpm_controlled(uint8_t channel) const;    // the chip is holding a target on this channel
   RpmReading get_rpm(uint8_t channel) const;
   bool is_stalled(uint8_t channel) const;
 
-  bool is_lost() const;                           // an update failed 3 s or more after the last OK
+  bool is_lost() const;                             // an update failed 3 s or more after the last OK
   uint32_t get_failed_transfers() const;
   uint32_t get_chip_resets() const;
 
-  void set_watchdog(bool enabled);                // these two take effect
-  void set_tach_edges(uint8_t edges);             // with the next update
-  void set_paused(bool paused);                   // true: run_update() makes no access
+  void set_watchdog(bool enabled);                  // these two take effect
+  void set_tach_edges(uint8_t edges);               // with the next update
+  void set_paused(bool paused);                     // true: run_update() makes no access
 };
 ```
 
@@ -136,12 +185,23 @@ Call `run_update()` about once a second, and only when your code has really deci
 | `WAITING` | No access. The chip is being left alone so that its watchdog can expire. | at full speed after 4 s |
 | `PAUSED` | No access, because of `set_paused(true)`. | at full speed after 4 s |
 
-The last two rows need `watchdog: true`. After anything but `OK` there are no readings: `get_rpm()` gives `NO_READING` and `is_stalled()` gives false. A channel runs at 255 until something sets its duty, and the duty of a channel that is not in use is ignored.
+The last two rows need `watchdog: true`. After anything but `OK` there are no readings: `get_rpm()` gives `NO_READING`, and `is_stalled()` and `is_rpm_controlled()` give false. A channel runs at 255 until something sets its duty, and the duty of a channel that is not in use is ignored.
+
+The last call of `set_duty()` and `set_target_rpm()` wins. It is fine to repeat the same target before every update.
+
+| `set_target_rpm()` with | Effect |
+|---|---|
+| a speed from the lowest target to 16000 | The channel changes to that target. |
+| a lower speed, 0 or a negative one | Ignored, with an error in the log. The channel keeps what it had. |
+| not a number, or above 16000 | Full speed, with an error in the log. |
+| a channel that is not in use | Ignored, with an error in the log. |
+
+If `set_tach_edges()` puts a target below the lowest one, its channel changes to full speed.
 
 ## What the driver does
 
-- **Start sequence,** at the first update and after every failure: watchdog on; RPM mode and ramp off, outputs not inverted; full speed on all five channels; the other settings; then everything is read back. The chip keeps its registers while the ESP32 restarts, which is why the order matters.
-- **Every update** first checks that the chip still has its settings, then reads speeds and stall flags, and writes your speeds last, changed or not. The first failed transfer ends the update.
+- **Start sequence,** at the first update and after every failure: watchdog on; outputs not inverted; then, for each of the five channels in turn, ramp off, speed control off and full speed; the other settings; then everything is read back. The chip keeps its registers while the ESP32 restarts, which is why the order matters.
+- **Every update** first checks that the chip still has its settings, then reads speeds and stall flags, and writes your speeds last, percentages changed or not, targets when they change. The first failed transfer ends the update.
 - **A chip that does not answer:** after 3 s without a good update it is tried only every 5 s, because more frequent attempts could keep its watchdog from expiring.
 
 ## What it cannot do for you
@@ -161,9 +221,18 @@ The data sheet leaves these open, and they are still to be checked on a real chi
 - Whether the ramp also applies when the watchdog expires.
 - How accurate the reading is below 500 RPM.
 
+For target speeds:
+
+- **What the count and the flags show when the tach wire is pulled while the chip holds a target.** The most important one. The fan should be at full speed about 5 s later, or 15 s if the count freezes.
+- Whether the chip holds a target without hunting, at low speeds and in the middle.
+- What the fan does when the chip takes over, from full speed and from a percentage.
+- How much the count of a steady fan jitters. The driver takes a count that stays exactly the same for 10 s for a dead signal.
+- How long a large change of the target takes.
+- Whether the speed control ends when the watchdog expires, and starts again afterwards.
+
 ## Development
 
-`make test` runs all tests, `make lint` checks the formatting, `make compile` builds both examples. Needed: a C++20 compiler, GoogleTest, pytest, clang-format and ESPHome with its ESP-IDF tools installed. Conventions: [STYLEGUIDE.md](STYLEGUIDE.md).
+`make test` runs all tests, `make lint` checks the formatting, `make compile` builds the examples. Needed: a C++20 compiler, GoogleTest, pytest, clang-format and ESPHome with its ESP-IDF tools installed. Conventions: [STYLEGUIDE.md](STYLEGUIDE.md).
 
 Written from Microchip's data sheet DS20006532A.
 
