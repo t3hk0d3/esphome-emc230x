@@ -2,6 +2,7 @@
 
 // What to say to the chip, in which order and when. No ESPHome includes, so that it can be tested on the PC.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -27,8 +28,10 @@ enum class UpdateResult : uint8_t {
   PAUSED,   // no access made: set_paused(true)
 };
 
+constexpr uint8_t MAX_CHANNELS = 5;
+
 struct Settings {
-  uint8_t channel_count{5};
+  uint8_t channel_count{MAX_CHANNELS};
   uint8_t channels_in_use{CHANNELS_MASK};  // bit n-1 is channel n
   bool watchdog{true};
   PwmFrequency pwm_frequency{PwmFrequency::HZ_26000};
@@ -53,16 +56,39 @@ struct Failure {
 
 class Driver {
  public:
-  Driver(RegisterBus &bus, const Settings &settings) : bus_(bus), settings_(settings) {}
+  Driver(RegisterBus &bus, const Settings &settings) : bus_(bus), settings_(settings) { this->duties_.fill(DUTY_FULL); }
 
   /// The only call that accesses the chip.
   UpdateResult run_update(uint32_t now_ms);
 
+  // Sent with the next update. False means refused, with nothing changed: a channel that is not in use, or an edge
+  // count other than 3, 5, 7 and 9.
+  bool set_duty(uint8_t channel, uint8_t duty);
+  bool set_tach_edges(uint8_t edges);
+  void set_watchdog(bool enabled);
+
+  /// While paused, run_update() makes no access.
+  void set_paused(bool paused);
+
+  // From the last update, if that returned OK. Otherwise there are no readings and no stall flags.
   RpmReading get_rpm(uint8_t channel) const;
+  bool is_stalled(uint8_t channel) const;
+
+  uint32_t get_failed_transfers() const { return this->failed_transfers_; }
+  /// How often an update found that the chip had lost its settings.
+  uint32_t get_chip_resets() const { return this->chip_resets_; }
+  /// True once after an update found that the chip's watchdog had expired.
+  bool take_watchdog_expired();
   const Failure &last_failure() const { return this->last_failure_; }
 
  protected:
+  bool is_in_use_(uint8_t channel) const;
+  void clear_readings_();
+  uint8_t configuration_() const;
+  uint8_t configuration_1_() const;
+
   bool start_sequence_();
+  bool normal_update_();
   bool write_(uint8_t address, uint8_t value);
   bool write_all_channels_(uint8_t channel_1_address, uint8_t value);
   bool read_(uint8_t address, uint8_t *data, size_t length);
@@ -72,6 +98,17 @@ class Driver {
   RegisterBus &bus_;
   Settings settings_;
   Failure last_failure_;
+
+  // Index 0 is channel 1
+  std::array<uint8_t, MAX_CHANNELS> duties_;
+  std::array<RpmReading, MAX_CHANNELS> rpm_{};
+  uint8_t stalled_{0};  // bit n-1 is channel n
+
+  uint32_t failed_transfers_{0};
+  uint32_t chip_resets_{0};
+  bool start_is_due_{true};
+  bool paused_{false};
+  bool watchdog_expired_{false};
 };
 
 }  // namespace esphome::emc230x

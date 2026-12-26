@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <memory>
+#include <string>
 #include <vector>
 
 #include "driver.h"
@@ -201,4 +203,319 @@ TEST(Driver_run_update, unused_bits_read_as_1__are_ignored) {
   } chip;
   Driver driver(chip, rack_settings());
   EXPECT_EQ(driver.run_update(0), UpdateResult::STARTED);
+}
+
+// --- run_update: normal ---
+
+namespace {
+
+/// A bench whose start sequence has run, so that the next update is a normal one. The access list is empty.
+struct StartedBench : Bench {
+  explicit StartedBench(const Settings &settings = rack_settings()) : Bench(settings) {
+    EXPECT_EQ(this->driver.run_update(0), UpdateResult::STARTED);
+    this->chip.accesses.clear();
+  }
+};
+
+void expect_no_readings(const Driver &driver) {
+  for (uint8_t channel : ALL_CHANNELS) {
+    EXPECT_EQ(driver.get_rpm(channel).state, RpmState::NO_READING) << "channel " << int(channel);
+    EXPECT_FALSE(driver.is_stalled(channel)) << "channel " << int(channel);
+  }
+}
+
+}  // namespace
+
+TEST(Driver_run_update, second_update__returns_ok) {
+  StartedBench bench;
+  EXPECT_EQ(bench.driver.run_update(1000), UpdateResult::OK);
+}
+
+TEST(Driver_run_update, first_update_after_boot__does_not_write_the_callers_speeds) {
+  Bench bench;
+  EXPECT_TRUE(bench.driver.set_duty(1, 77));
+  bench.driver.run_update(0);
+  EXPECT_EQ(bench.chip.registers[0x30], 255);
+}
+
+TEST(Driver_run_update, second_update__writes_the_callers_speeds) {
+  StartedBench bench;
+  for (uint8_t channel : {1, 2, 3, 4})
+    EXPECT_TRUE(bench.driver.set_duty(channel, channel * 10));
+  bench.driver.run_update(1000);
+  for (uint8_t channel : {1, 2, 3, 4})
+    EXPECT_EQ(bench.chip.effective_duty(channel), channel * 10);
+}
+
+TEST(Driver_run_update, second_update__leaves_unused_channels_alone) {
+  StartedBench bench;
+  bench.driver.run_update(1000);
+  for (const Access &access : bench.chip.accesses)
+    EXPECT_NE(access.address & 0xF0, 0x70);
+  EXPECT_EQ(bench.chip.effective_duty(5), 255);
+}
+
+TEST(Driver_run_update, second_update__writes_only_speeds_and_writes_them_last) {
+  StartedBench bench;
+  bench.driver.run_update(1000);
+  const auto &accesses = bench.chip.accesses;
+  ASSERT_GE(accesses.size(), 4u);
+  std::vector<uint8_t> last;
+  for (auto it = accesses.end() - 4; it != accesses.end(); ++it) {
+    EXPECT_EQ(it->kind, Access::Kind::WRITE);
+    last.push_back(it->address);
+  }
+  EXPECT_EQ(last, (std::vector<uint8_t>{0x30, 0x40, 0x50, 0x60}));
+  EXPECT_EQ(bench.chip.written_addresses(), last);
+}
+
+TEST(Driver_run_update, speeds_unchanged__are_written_again) {
+  StartedBench bench;
+  bench.driver.run_update(1000);
+  bench.chip.accesses.clear();
+  bench.driver.run_update(2000);
+  EXPECT_EQ(bench.chip.written_addresses(), (std::vector<uint8_t>{0x30, 0x40, 0x50, 0x60}));
+}
+
+TEST(Driver_run_update, speed_never_set__stays_at_full) {
+  StartedBench bench;
+  bench.driver.set_duty(1, 77);
+  bench.driver.run_update(1000);
+  EXPECT_EQ(bench.chip.effective_duty(2), 255);
+}
+
+TEST(Driver_run_update, fan_turning__gives_its_speed) {
+  StartedBench bench;
+  bench.chip.set_count(2, 1966);
+  bench.driver.run_update(1000);
+  EXPECT_EQ(bench.driver.get_rpm(2).state, RpmState::TURNING);
+  EXPECT_NEAR(bench.driver.get_rpm(2).rpm, 1000.0f, 1.0f);
+}
+
+TEST(Driver_run_update, fan_stopped__gives_stopped) {
+  StartedBench bench;
+  bench.driver.run_update(1000);
+  EXPECT_EQ(bench.driver.get_rpm(2).state, RpmState::STOPPED);
+}
+
+TEST(Driver_run_update, unknown_channel__gives_no_reading) {
+  StartedBench bench;
+  bench.driver.run_update(1000);
+  for (uint8_t channel : {0, 5, 6, 255}) {
+    EXPECT_EQ(bench.driver.get_rpm(channel).state, RpmState::NO_READING) << int(channel);
+    EXPECT_FALSE(bench.driver.is_stalled(channel)) << int(channel);
+  }
+}
+
+TEST(Driver_run_update, stall_flag_of_channel_2__is_reported_for_channel_2_only) {
+  StartedBench bench;
+  bench.chip.registers[0x25] = 0b00010;
+  bench.driver.run_update(1000);
+  EXPECT_FALSE(bench.driver.is_stalled(1));
+  EXPECT_TRUE(bench.driver.is_stalled(2));
+  EXPECT_FALSE(bench.driver.is_stalled(3));
+}
+
+TEST(Driver_run_update, watchdog_had_expired__is_reported_once) {
+  StartedBench bench;
+  EXPECT_FALSE(bench.driver.take_watchdog_expired());
+  bench.chip.registers[0x24] = 0x80;
+  bench.driver.run_update(1000);
+  EXPECT_TRUE(bench.driver.take_watchdog_expired());
+  EXPECT_FALSE(bench.driver.take_watchdog_expired());
+}
+
+// --- run_update: errors ---
+
+namespace {
+
+/// Fails every transfer of one update in turn, each time on a fresh bench.
+template<typename MakeBench>
+void expect_every_failed_transfer_ends_the_update(MakeBench make_bench) {
+  size_t transfers;
+  {
+    auto bench = make_bench();
+    bench->driver.run_update(1000);
+    transfers = bench->chip.accesses.size();
+  }
+  ASSERT_GT(transfers, 10u);
+  for (size_t k = 0; k < transfers; k++) {
+    SCOPED_TRACE("transfer " + std::to_string(k));
+    auto bench = make_bench();
+    bench->chip.fail_transfer(k);
+    EXPECT_EQ(bench->driver.run_update(1000), UpdateResult::FAILED);
+    EXPECT_EQ(bench->chip.accesses.size(), k + 1);
+    EXPECT_EQ(bench->driver.get_failed_transfers(), 1u);
+    EXPECT_EQ(bench->driver.get_chip_resets(), 0u);
+    EXPECT_EQ(bench->driver.last_failure().kind, Failure::Kind::TRANSFER);
+    EXPECT_EQ(bench->driver.last_failure().address, bench->chip.accesses.back().address);
+    expect_no_readings(bench->driver);
+  }
+}
+
+}  // namespace
+
+TEST(Driver_run_update, any_transfer_of_the_start_sequence_fails__ends_the_update) {
+  expect_every_failed_transfer_ends_the_update([] { return std::make_unique<Bench>(); });
+}
+
+TEST(Driver_run_update, any_transfer_of_a_normal_update_fails__ends_the_update) {
+  expect_every_failed_transfer_ends_the_update([] {
+    auto bench = std::make_unique<StartedBench>();
+    bench->chip.set_count(1, 1966);
+    bench->chip.registers[0x25] = 0b00001;
+    return bench;
+  });
+}
+
+TEST(Driver_run_update, update_fails_after_a_good_one__takes_the_readings_back) {
+  StartedBench bench;
+  bench.chip.set_count(1, 1966);
+  bench.chip.registers[0x25] = 0b00001;
+  bench.driver.run_update(1000);
+  ASSERT_TRUE(bench.driver.is_stalled(1));
+  bench.chip.silent = true;
+  bench.driver.run_update(2000);
+  expect_no_readings(bench.driver);
+}
+
+TEST(Driver_run_update, a_read_fails__no_speed_was_written) {
+  StartedBench bench;
+  bench.driver.run_update(1000);
+  const size_t reads = bench.chip.accesses.size() - bench.chip.written_addresses().size();
+  for (size_t k = 0; k < reads; k++) {
+    StartedBench failing;
+    failing.driver.set_duty(1, 20);
+    failing.chip.fail_transfer(k);
+    failing.driver.run_update(1000);
+    EXPECT_TRUE(failing.chip.written_addresses().empty()) << "transfer " << k;
+  }
+}
+
+TEST(Driver_run_update, update_after_a_failed_one__runs_the_start_sequence) {
+  StartedBench bench;
+  bench.driver.set_duty(1, 20);
+  bench.driver.run_update(1000);
+  bench.chip.fail_transfer(0);
+  EXPECT_EQ(bench.driver.run_update(2000), UpdateResult::FAILED);
+  EXPECT_EQ(bench.driver.run_update(3000), UpdateResult::STARTED);
+  EXPECT_EQ(bench.chip.effective_duty(1), 255);
+  EXPECT_EQ(bench.driver.run_update(4000), UpdateResult::OK);
+  EXPECT_EQ(bench.chip.effective_duty(1), 20);
+}
+
+TEST(Driver_run_update, chip_reset_by_itself__is_noticed_and_started_again) {
+  StartedBench bench;
+  bench.driver.run_update(1000);
+  bench.chip.reset();
+  EXPECT_EQ(bench.driver.run_update(2000), UpdateResult::FAILED);
+  EXPECT_EQ(bench.driver.get_chip_resets(), 1u);
+  EXPECT_EQ(bench.driver.get_failed_transfers(), 0u);
+  EXPECT_EQ(bench.driver.last_failure().kind, Failure::Kind::SETTINGS_LOST);
+  EXPECT_EQ(bench.driver.run_update(3000), UpdateResult::STARTED);
+  EXPECT_EQ(bench.driver.run_update(4000), UpdateResult::OK);
+}
+
+TEST(Driver_run_update, configuration_1_of_a_used_channel_changed__counts_as_a_reset) {
+  for (uint8_t address : {0x32, 0x42, 0x52, 0x62}) {
+    StartedBench bench;
+    bench.chip.registers[address] = 0x2B;
+    EXPECT_EQ(bench.driver.run_update(1000), UpdateResult::FAILED) << int(address);
+    EXPECT_EQ(bench.driver.get_chip_resets(), 1u) << int(address);
+  }
+}
+
+TEST(Driver_run_update, setting_not_stored__does_not_count_as_a_reset) {
+  Bench bench;
+  bench.chip.not_stored = 0x37;
+  EXPECT_EQ(bench.driver.run_update(0), UpdateResult::FAILED);
+  EXPECT_EQ(bench.driver.get_chip_resets(), 0u);
+  EXPECT_EQ(bench.driver.get_failed_transfers(), 0u);
+}
+
+// --- set_duty ---
+
+TEST(Driver_set_duty, channel_not_in_use__is_refused_and_stays_at_full) {
+  Bench bench;
+  for (uint8_t channel : {0, 5, 6, 255})
+    EXPECT_FALSE(bench.driver.set_duty(channel, 10)) << int(channel);
+  bench.driver.run_update(0);
+  bench.driver.run_update(1000);
+  for (uint8_t channel : ALL_CHANNELS)
+    EXPECT_EQ(bench.chip.effective_duty(channel), 255) << int(channel);
+}
+
+// --- set_tach_edges, set_watchdog ---
+
+TEST(Driver_set_tach_edges, new_value__is_sent_with_the_next_update) {
+  StartedBench bench;
+  bench.driver.run_update(1000);
+  bench.chip.accesses.clear();
+  EXPECT_TRUE(bench.driver.set_tach_edges(5));
+  EXPECT_TRUE(bench.chip.accesses.empty());
+  EXPECT_EQ(bench.driver.run_update(2000), UpdateResult::STARTED);
+  EXPECT_EQ(bench.chip.registers[0x32], 0x08);
+}
+
+TEST(Driver_set_tach_edges, new_value__is_used_for_the_speed) {
+  StartedBench bench;
+  bench.driver.set_tach_edges(5);
+  bench.chip.set_count(1, 3932);
+  bench.driver.run_update(1000);
+  bench.driver.run_update(2000);
+  EXPECT_NEAR(bench.driver.get_rpm(1).rpm, 1000.0f, 1.0f);
+}
+
+TEST(Driver_set_tach_edges, same_value__changes_nothing) {
+  StartedBench bench;
+  EXPECT_TRUE(bench.driver.set_tach_edges(3));
+  EXPECT_EQ(bench.driver.run_update(1000), UpdateResult::OK);
+}
+
+TEST(Driver_set_tach_edges, edges_4__is_refused) {
+  StartedBench bench;
+  EXPECT_FALSE(bench.driver.set_tach_edges(4));
+  EXPECT_EQ(bench.driver.run_update(1000), UpdateResult::OK);
+}
+
+TEST(Driver_set_watchdog, new_value__is_sent_with_the_next_update) {
+  StartedBench bench;
+  bench.driver.set_watchdog(false);
+  EXPECT_TRUE(bench.chip.accesses.empty());
+  EXPECT_EQ(bench.driver.run_update(1000), UpdateResult::STARTED);
+  EXPECT_EQ(bench.chip.registers[0x20], 0x40);
+  EXPECT_EQ(bench.driver.run_update(2000), UpdateResult::OK);
+}
+
+TEST(Driver_set_watchdog, same_value__changes_nothing) {
+  StartedBench bench;
+  bench.driver.set_watchdog(true);
+  EXPECT_EQ(bench.driver.run_update(1000), UpdateResult::OK);
+}
+
+// --- set_paused ---
+
+TEST(Driver_set_paused, paused__makes_no_access) {
+  StartedBench bench;
+  bench.driver.set_paused(true);
+  EXPECT_EQ(bench.driver.run_update(1000), UpdateResult::PAUSED);
+  EXPECT_TRUE(bench.chip.accesses.empty());
+}
+
+TEST(Driver_set_paused, paused__takes_the_readings_back_at_once) {
+  StartedBench bench;
+  bench.chip.set_count(1, 1966);
+  bench.driver.run_update(1000);
+  ASSERT_EQ(bench.driver.get_rpm(1).state, RpmState::TURNING);
+  bench.driver.set_paused(true);
+  expect_no_readings(bench.driver);
+}
+
+TEST(Driver_set_paused, resumed_with_a_healthy_chip__returns_ok) {
+  StartedBench bench;
+  bench.driver.run_update(1000);
+  bench.driver.set_paused(true);
+  bench.driver.run_update(2000);
+  bench.driver.set_paused(false);
+  EXPECT_EQ(bench.driver.run_update(60000), UpdateResult::OK);
 }
