@@ -80,9 +80,11 @@ number:
 
 - **Until there is a target,** the fan runs at full speed. After a start that is until something sets the number, unless it has `initial_value` or `restore_value`.
 - **The chip takes over only a fan that has just been measured turning.** A fan that stands still or turns too slowly to be measured therefore runs at full speed for an update or two first.
-- **Without a valid tach signal** the driver takes the fan back to full speed: after about 5 s, or 15 s if the reading freezes. A fan that stalls and restarts again and again is taken back too. It stays at full speed for 5 minutes, whatever targets are set, and then the chip gets another try. A percentage works at any time.
+- **Without a valid tach signal** the driver takes the fan back to full speed. With one update per second that takes about 6 s, or 15 s if the reading freezes. A fan that stalls and restarts again and again is taken back too. It stays at full speed for 5 minutes, whatever targets are set, and then the chip gets another try. A percentage works at any time.
 - **If the updates stop,** the chip's watchdog ends the speed control and sets full speed, as for percentages.
 - **Percentages and targets** can be mixed on one chip. On one channel the last one set wins, so do not give a channel both an `output` and a `number`.
+
+The tach signal is judged only at updates, so **run about one update per second.** A signal is lost when an update finds it bad 5 s or more after the first bad one. A reading counts as frozen when it has been exactly the same for 10 s and 10 updates. With an update every 3 s, that is up to 9 s for a dead signal and 36 s for a frozen one; with one every 60 s, which needs `watchdog: false`, 2 minutes and 10 to 11 minutes.
 
 The lowest target is 280 RPM with `tach_edges: 3` and 559 RPM with 5, times the multiplier. That is about 10 % above the lowest speed the chip can measure.
 
@@ -91,6 +93,7 @@ What to watch out for:
 - **A false tach signal that looks like a turning fan,** such as steady noise on an open wire, cannot be recognised. The chip then slows the fan down to `min_drive`.
 - **A fan that stops at `min_drive`** needs a higher one. The driver takes such a fan back to full speed and logs a warning.
 - **With `watchdog: false`** nothing ends the speed control when the updates stop, and nobody checks the tach signal any more.
+- **When the speed control ends,** the fan falls back to the last percentage it was given before, until the driver's next write a fraction of a millisecond later. If exactly that write fails, it stays there until a retry succeeds or the watchdog expires.
 - **`ramp_time`** applies to percentages only.
 - **`number.set` with a value outside the limits,** or one that is not a number, is dropped by ESPHome before the driver sees it, and the old target stays. For calculated targets use `set_target_rpm()`, which gives full speed for a value that is not a number.
 - **The stall flag** can come and go while the chip tries to restart a fan.
@@ -223,7 +226,7 @@ The data sheet leaves these open, and they are still to be checked on a real chi
 
 For target speeds:
 
-- **What the count and the flags show when the tach wire is pulled while the chip holds a target.** The most important one. The fan should be at full speed about 5 s later, or 15 s if the count freezes.
+- **What the count and the flags show when the tach wire is pulled while the chip holds a target.** The most important one. With one update per second, the fan should be at full speed about 6 s later, or 15 s if the count freezes.
 - Whether the chip holds a target without hunting, at low speeds and in the middle.
 - What the fan does when the chip takes over, from full speed and from a percentage.
 - How much the count of a steady fan jitters. The driver takes a count that stays exactly the same for 10 s for a dead signal.

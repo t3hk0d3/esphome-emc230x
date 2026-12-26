@@ -151,6 +151,12 @@ ACCEPTED = {
     "min_drive_10%": SMALLEST + "  min_drive: 10%\n",
     "min_drive_100%": SMALLEST + "  min_drive: 100%\n",
     "number_only_channel": platform("number", "name: Target\n    channel: 1"),
+    "number_update_interval_60s": platform("number", "name: Target\n    channel: 1").replace(
+        "update_interval: 1s", "update_interval: 60s\n  watchdog: false"
+    ),
+    "number_update_interval_never": platform("number", "name: Target\n    channel: 1").replace(
+        "update_interval: 1s", "update_interval: never"
+    ),
     "number_restore_without_initial_value": platform("number", "name: Target\n    channel: 1\n    restore_value: true"),
     "number_multiplier_8_with_max_value": platform("number", "name: Target\n    channel: 1\n    max_value: 8000").replace(
         "number:", "  tach_multiplier: 8\nnumber:"
@@ -257,6 +263,15 @@ def test_config__bus_scan_on__gives_a_warning(checked):
 
 def test_config__bus_scan_off__gives_no_warning(checked):
     assert "Set 'scan: false'" not in checked["smallest"].stdout
+
+
+def test_config__number_and_a_long_update_interval__gives_a_warning(checked):
+    assert "a lost tach signal is noticed late" in checked["number_update_interval_60s"].stdout
+
+
+@pytest.mark.parametrize("name", ["number_only_channel", "number_update_interval_never"])
+def test_config__number_and_a_usual_update_interval__gives_no_warning(checked, name):
+    assert "a lost tach signal is noticed late" not in checked[name].stdout
 
 
 @pytest.mark.parametrize("name", REFUSED)

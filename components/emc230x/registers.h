@@ -72,6 +72,8 @@ constexpr uint16_t MAX_TURNING_COUNT = VALID_TACH_COUNT * 32;
 /// The slowest target. About 10 % faster than the stall limit, where normal jitter would look like a stopped fan.
 constexpr uint16_t MAX_TARGET_COUNT = 7040;
 constexpr float MAX_TARGET_RPM = 16000.0f;
+/// A faster reading is noise. Above the highest target, so that a fan that is a little too fast keeps its target.
+constexpr float MAX_PLAUSIBLE_RPM = 17600.0f;
 
 constexpr uint16_t RAMP_PERIOD_MS = 100;
 

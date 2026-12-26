@@ -212,7 +212,7 @@ bool Driver::normal_update_(uint32_t now_ms) {
     const uint16_t count = count_from_bytes(tach[0], tach[1]);
     const RpmReading rpm = rpm_from_count(count, this->settings_.tach_edges, this->settings_.tach_multiplier);
     const bool plausible =
-        rpm.state == RpmState::TURNING && rpm.rpm <= MAX_TARGET_RPM && !(bad_signals & (1 << (channel - 1)));
+        rpm.state == RpmState::TURNING && rpm.rpm <= MAX_PLAUSIBLE_RPM && !(bad_signals & (1 << (channel - 1)));
     this->channels_[channel - 1].rpm = rpm;
     this->channels_[channel - 1].tach.add(count, plausible, now_ms);
   }

@@ -676,7 +676,7 @@ struct BadSignal {
 };
 
 constexpr BadSignal BAD_SIGNALS[] = {
-    {"stopped", 8191, 0, 0},          {"too slow", 7841, 0, 0},           {"faster than 16000 RPM", 120, 0, 0},
+    {"stopped", 8191, 0, 0},          {"too slow", 7841, 0, 0},           {"impossibly fast", 110, 0, 0},
     {"stall flag", 1500, 0b00010, 0}, {"spin-up flag", 1500, 0, 0b00010},
 };
 
@@ -983,6 +983,54 @@ TEST(Driver_run_update, count_frozen__fan_is_taken_back_after_15_s) {
   bench.update();
   EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
   EXPECT_EQ(bench.chip.effective_duty(2), 255);
+}
+
+TEST(Driver_run_update, updates_every_3_s_and_signal_dead__fan_is_taken_back_after_9_s) {
+  HandedOverBench bench;
+  bench.counts[1] = 8191;
+  for (int i = 0; i < 2; i++) {
+    bench.update(3000);
+    EXPECT_TRUE(bench.driver.is_rpm_controlled(2)) << i;
+  }
+  bench.update(3000);
+  EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+}
+
+TEST(Driver_run_update, updates_every_3_s_and_count_frozen__fan_is_taken_back_after_33_s) {
+  HandedOverBench bench;
+  bench.frozen = true;  // at the count of the handover
+  for (int i = 1; i < 11; i++) {
+    bench.update(3000);
+    EXPECT_TRUE(bench.driver.is_rpm_controlled(2)) << i;
+  }
+  bench.update(3000);
+  EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+}
+
+TEST(Driver_run_update, updates_every_60_s_without_watchdog__dead_and_frozen_signals_are_given_up) {
+  Settings settings = rack_settings();
+  settings.watchdog = false;
+  HandedOverBench dead(settings);
+  dead.counts[1] = 8191;
+  for (int i = 0; i < 2; i++)
+    dead.update(60000);
+  EXPECT_FALSE(dead.driver.is_rpm_controlled(2));
+
+  HandedOverBench frozen(settings);
+  frozen.frozen = true;
+  for (int i = 0; i < 11; i++)
+    frozen.update(60000);
+  EXPECT_FALSE(frozen.driver.is_rpm_controlled(2));
+}
+
+TEST(Driver_run_update, highest_target_and_the_fan_a_little_faster__chip_keeps_the_fan) {
+  HandedOverBench bench;
+  bench.driver.set_target_rpm(2, 16000.0f);  // count 123
+  for (int seconds = 0; seconds < 20; seconds++) {
+    bench.counts[1] = seconds % 2 ? 120 : 124;  // up to 16384 RPM
+    bench.update();
+    ASSERT_TRUE(bench.driver.is_rpm_controlled(2)) << seconds;
+  }
 }
 
 TEST(Driver_run_update, fan_stalls_and_restarts_again_and_again__is_taken_back) {

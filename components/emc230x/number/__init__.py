@@ -1,3 +1,4 @@
+import logging
 import math
 
 import esphome.codegen as cg
@@ -10,6 +11,7 @@ from esphome.const import (
     CONF_MIN_VALUE,
     CONF_RESTORE_VALUE,
     CONF_STEP,
+    CONF_UPDATE_INTERVAL,
     ICON_FAN,
     UNIT_REVOLUTIONS_PER_MINUTE,
 )
@@ -20,10 +22,13 @@ from .. import (
     CONF_EMC230X_ID,
     CONF_TACH_EDGES,
     CONF_TACH_MULTIPLIER,
+    MAX_INTERVAL_WITH_WATCHDOG,
     config_of,
     emc230x_ns,
     final_validate_channel,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 DEPENDENCIES = ["emc230x"]
 
@@ -77,6 +82,15 @@ def final_validate(config: ConfigType) -> ConfigType:
         raise cv.Invalid(
             f"initial_value must be from {minimum:g} to {maximum:g} RPM",
             path=[CONF_INITIAL_VALUE],
+        )
+
+    interval = chip[CONF_UPDATE_INTERVAL]
+    if interval != cv.update_interval("never") and interval > MAX_INTERVAL_WITH_WATCHDOG:
+        _LOGGER.warning(
+            "With an update of %s only every %s, a lost tach signal is noticed late, and the chip may keep the fan slow "
+            "until then. About 1s is best for target speeds",
+            chip_id,
+            interval,
         )
     return config
 
