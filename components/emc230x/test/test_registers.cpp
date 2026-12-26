@@ -73,6 +73,56 @@ TEST(Registers_duty_from_level, not_a_number__is_255) {
   EXPECT_EQ(duty_from_level(std::numeric_limits<float>::quiet_NaN()), 255);
 }
 
+TEST(Registers_config1_rpm_mode_value, edges_3_multiplier_1__is_0x83) { EXPECT_EQ(config1_rpm_mode_value(3, 1), 0x83); }
+TEST(Registers_config1_rpm_mode_value, edges_5_multiplier_2__is_0xab) { EXPECT_EQ(config1_rpm_mode_value(5, 2), 0xAB); }
+
+namespace {
+
+void expect_accepted(const Target &target, uint16_t count) {
+  EXPECT_EQ(target.result, TargetResult::ACCEPTED);
+  EXPECT_EQ(target.count, count);
+}
+
+void expect_not_accepted(const Target &target, TargetResult result) {
+  EXPECT_EQ(target.result, result);
+  EXPECT_EQ(target.count, 0);
+}
+
+}  // namespace
+
+TEST(Registers_target_from_rpm, rpm_1000_edges_3__is_accepted_with_count_1966) {
+  expect_accepted(target_from_rpm(1000.0f, 3, 1), 1966);
+}
+TEST(Registers_target_from_rpm, rpm_1000_edges_5__is_accepted_with_count_3932) {
+  expect_accepted(target_from_rpm(1000.0f, 5, 1), 3932);
+}
+TEST(Registers_target_from_rpm, rpm_2000_edges_5_multiplier_2__is_accepted_with_count_3932) {
+  expect_accepted(target_from_rpm(2000.0f, 5, 2), 3932);
+}
+TEST(Registers_target_from_rpm, rpm_560_edges_5__is_accepted_with_count_7022) {
+  expect_accepted(target_from_rpm(560.0f, 5, 1), 7022);
+}
+TEST(Registers_target_from_rpm, rpm_16000__is_accepted_with_count_246) {
+  expect_accepted(target_from_rpm(16000.0f, 5, 1), 246);
+}
+TEST(Registers_target_from_rpm, below_the_lowest_target__is_refused) {
+  expect_not_accepted(target_from_rpm(550.0f, 5, 1), TargetResult::REFUSED);
+  expect_not_accepted(target_from_rpm(1000.0f, 5, 2), TargetResult::REFUSED);
+}
+TEST(Registers_target_from_rpm, zero_tiny_or_negative__is_refused) {
+  for (float rpm : {0.0f, -0.0f, 1e-30f, -1.0f, -1000.0f, -std::numeric_limits<float>::infinity()})
+    expect_not_accepted(target_from_rpm(rpm, 5, 1), TargetResult::REFUSED);
+}
+TEST(Registers_target_from_rpm, above_16000_or_not_a_number__is_full_speed) {
+  for (float rpm : {16001.0f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()})
+    expect_not_accepted(target_from_rpm(rpm, 5, 1), TargetResult::FULL_SPEED);
+}
+
+TEST(Registers_target_bytes, count_1966__are_0x70_and_0x3d) {
+  EXPECT_EQ(target_low_byte(1966), 0x70);
+  EXPECT_EQ(target_high_byte(1966), 0x3D);
+}
+
 TEST(Registers_channel_register, channel_1_and_5__are_0x30_and_0x70) {
   EXPECT_EQ(channel_register(1, REG_FAN_SETTING), 0x30);
   EXPECT_EQ(channel_register(5, REG_FAN_SETTING), 0x70);
