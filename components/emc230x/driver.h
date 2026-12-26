@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "registers.h"
+#include "tach_monitor.h"
 
 namespace esphome::emc230x {
 
@@ -44,6 +45,7 @@ struct Settings {
   uint16_t ramp_time_ms{0};  // 0 is off
   bool noise_filter{true};
   bool fan_alerts{false};
+  uint8_t min_drive{51};  // the lowest speed the chip may use to hold a target, 0 to 255
 };
 
 struct Failure {
@@ -51,7 +53,7 @@ struct Failure {
     NONE,
     TRANSFER,       // the chip did not answer
     SETTINGS_LOST,  // a setting that had been in the chip has changed
-    NOT_STORED,     // the chip did not keep what the start sequence wrote
+    NOT_STORED,     // the chip did not keep what this update wrote
   } kind{Kind::NONE};
   uint8_t address{0};
   uint8_t expected{0};
@@ -60,7 +62,7 @@ struct Failure {
 
 class Driver {
  public:
-  Driver(RegisterBus &bus, const Settings &settings) : bus_(bus), settings_(settings) { this->duties_.fill(DUTY_FULL); }
+  Driver(RegisterBus &bus, const Settings &settings) : bus_(bus), settings_(settings) {}
 
   /// The only call that accesses the chip.
   UpdateResult run_update(uint32_t now_ms);
@@ -70,6 +72,14 @@ class Driver {
   bool set_duty(uint8_t channel, uint8_t duty);
   bool set_tach_edges(uint8_t edges);
   void set_watchdog(bool enabled);
+
+  /// Has the chip hold a speed, instead of a percentage from set_duty(); the last call of the two wins. Sent with the
+  /// next update. Until the fan has been measured turning, it gets full speed.
+  /// REFUSED changes nothing: the channel is not in use, or the speed is too low to measure. FULL_SPEED is for a speed
+  /// that is not a number or impossibly high, and does the same as set_duty(channel, 255).
+  TargetResult set_target_rpm(uint8_t channel, float rpm);
+  /// The chip is holding a target on this channel, as of the last update, if that returned OK.
+  bool is_rpm_controlled(uint8_t channel) const;
 
   /// While paused, run_update() makes no access.
   void set_paused(bool paused);
@@ -89,13 +99,35 @@ class Driver {
   const Failure &last_failure() const { return this->last_failure_; }
 
  protected:
+  struct Channel {
+    // What the caller wants. The target is kept as a speed, because its count depends on the tach settings.
+    bool wants_target{false};
+    float target_rpm{0.0f};
+    uint8_t duty{DUTY_FULL};
+
+    // What the chip has
+    uint16_t held_count{0};        // the target it is holding; 0 with RPM mode off
+    bool has_rpm_settings{false};  // the ramp is off, because of a handover
+
+    RpmReading rpm;
+    TachMonitor tach;
+  };
+
   bool is_in_use_(uint8_t channel) const;
   void clear_readings_();
   uint8_t configuration_() const;
-  uint8_t configuration_1_() const;
+  uint8_t configuration_1_(bool rpm_mode) const;
+  uint8_t configuration_2_(bool ramp) const;
+  uint8_t max_step_() const;
 
   bool start_sequence_();
-  bool normal_update_();
+  bool normal_update_(uint32_t now_ms);
+  bool check_channel_(uint8_t channel, bool watchdog_expired);
+  bool write_channel_(uint8_t channel, bool watchdog_expired);
+  bool hand_over_(uint8_t channel, uint16_t count);
+  bool write_target_(uint8_t channel, uint16_t count);
+  bool end_rpm_mode_(uint8_t channel, uint8_t duty);
+  bool restore_ramp_(uint8_t channel);
   bool write_(uint8_t address, uint8_t value);
   bool write_all_channels_(uint8_t channel_1_address, uint8_t value);
   bool read_(uint8_t address, uint8_t *data, size_t length);
@@ -106,10 +138,8 @@ class Driver {
   Settings settings_;
   Failure last_failure_;
 
-  // Index 0 is channel 1
-  std::array<uint8_t, MAX_CHANNELS> duties_;
-  std::array<RpmReading, MAX_CHANNELS> rpm_{};
-  uint8_t stalled_{0};  // bit n-1 is channel n
+  std::array<Channel, MAX_CHANNELS> channels_{};  // index 0 is channel 1
+  uint8_t stalled_{0};                            // bit n-1 is channel n
 
   uint32_t failed_transfers_{0};
   uint32_t chip_resets_{0};
@@ -117,6 +147,7 @@ class Driver {
   uint32_t last_attempt_ms_{0};
   bool attempted_{false};
   bool last_attempt_failed_{false};
+  bool last_result_was_ok_{false};
   bool lost_{false};
   bool start_is_due_{true};
   bool paused_{false};

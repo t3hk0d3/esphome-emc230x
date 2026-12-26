@@ -1,8 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "driver.h"
@@ -28,6 +31,7 @@ struct Bench {
 
   FakeChip chip;
   Driver driver;
+  uint32_t now{0};  // of the last update
 };
 
 }  // namespace
@@ -357,13 +361,14 @@ TEST(Driver_run_update, watchdog_had_expired__is_reported_once) {
 
 namespace {
 
-/// Fails every transfer of one update in turn, each time on a fresh bench.
+/// Fails every transfer of one update in turn, each time on a fresh bench. The next good update must have every channel
+/// at full speed.
 template<typename MakeBench>
 void expect_every_failed_transfer_ends_the_update(MakeBench make_bench) {
   size_t transfers;
   {
     auto bench = make_bench();
-    bench->driver.run_update(1000);
+    bench->driver.run_update(bench->now + 1000);
     transfers = bench->chip.accesses.size();
   }
   ASSERT_GT(transfers, 10u);
@@ -371,13 +376,17 @@ void expect_every_failed_transfer_ends_the_update(MakeBench make_bench) {
     SCOPED_TRACE("transfer " + std::to_string(k));
     auto bench = make_bench();
     bench->chip.fail_transfer(k);
-    EXPECT_EQ(bench->driver.run_update(1000), UpdateResult::FAILED);
+    EXPECT_EQ(bench->driver.run_update(bench->now + 1000), UpdateResult::FAILED);
     EXPECT_EQ(bench->chip.accesses.size(), k + 1);
     EXPECT_EQ(bench->driver.get_failed_transfers(), 1u);
     EXPECT_EQ(bench->driver.get_chip_resets(), 0u);
     EXPECT_EQ(bench->driver.last_failure().kind, Failure::Kind::TRANSFER);
     EXPECT_EQ(bench->driver.last_failure().address, bench->chip.accesses.back().address);
     expect_no_readings(bench->driver);
+
+    EXPECT_EQ(bench->driver.run_update(bench->now + 2000), UpdateResult::STARTED);
+    for (uint8_t channel : ALL_CHANNELS)
+      EXPECT_EQ(bench->chip.effective_duty(channel), 255) << "channel " << int(channel);
   }
 }
 
@@ -471,6 +480,433 @@ TEST(Driver_set_duty, channel_not_in_use__is_refused_and_stays_at_full) {
   bench.driver.run_update(1000);
   for (uint8_t channel : ALL_CHANNELS)
     EXPECT_EQ(bench.chip.effective_duty(channel), 255) << int(channel);
+}
+
+// --- set_target_rpm ---
+
+namespace {
+
+/// Fans 1 to 4 turn, and their counts jitter as those of real fans do. The access list is empty.
+struct TurningBench : StartedBench {
+  explicit TurningBench(const Settings &settings = rack_settings()) : StartedBench(settings) { this->measure(); }
+
+  void measure() {
+    this->jitter = !this->jitter;
+    for (uint8_t channel : {1, 2, 3, 4}) {
+      const uint16_t count = this->counts[channel - 1];
+      this->chip.set_count(channel, this->frozen || count == 8191 ? count : count + this->jitter);
+    }
+  }
+
+  /// One more update, 1 s later. Afterwards the access list holds only this update.
+  UpdateResult update(uint32_t after_ms = 1000) {
+    this->now += after_ms;
+    this->measure();
+    this->chip.accesses.clear();
+    return this->driver.run_update(this->now);
+  }
+
+  std::array<uint16_t, 4> counts{1500, 1500, 1500, 1500};  // 1311 RPM with 3 edges; 8191 is a stopped fan
+  bool frozen{false};
+  bool jitter{false};
+};
+
+/// The chip holds 1000 RPM on channel 2. The access list is empty.
+struct HandedOverBench : TurningBench {
+  explicit HandedOverBench(const Settings &settings = rack_settings()) : TurningBench(settings) {
+    EXPECT_EQ(this->driver.set_target_rpm(2, 1000.0f), TargetResult::ACCEPTED);
+    EXPECT_EQ(this->update(), UpdateResult::OK);
+    EXPECT_TRUE(this->driver.is_rpm_controlled(2));
+    this->chip.accesses.clear();
+  }
+};
+
+using Writes = std::vector<std::pair<uint8_t, uint8_t>>;
+
+/// Address and value of every write to the registers of a channel, in order
+Writes writes_to_channel(const FakeChip &chip, uint8_t channel) {
+  Writes result;
+  for (const Access &access : chip.accesses) {
+    if (access.kind == Access::Kind::WRITE && access.address >> 4 == channel + 2)
+      result.emplace_back(access.address, access.value);
+  }
+  return result;
+}
+
+void expect_writes_of_channel_are_read_back(const FakeChip &chip, uint8_t channel) {
+  for (auto write = chip.accesses.begin(); write != chip.accesses.end(); ++write) {
+    if (write->kind != Access::Kind::WRITE || write->address >> 4 != channel + 2)
+      continue;
+    EXPECT_TRUE(std::any_of(write, chip.accesses.end(),
+                            [write](const Access &access) {
+                              return access.kind == Access::Kind::READ && access.address == write->address;
+                            }))
+        << std::hex << int(write->address);
+  }
+}
+
+constexpr float NOT_A_NUMBER = std::numeric_limits<float>::quiet_NaN();
+
+}  // namespace
+
+TEST(Driver_set_target_rpm, reachable_speed__is_accepted_and_makes_no_access) {
+  StartedBench bench;
+  EXPECT_EQ(bench.driver.set_target_rpm(1, 1000.0f), TargetResult::ACCEPTED);
+  EXPECT_TRUE(bench.chip.accesses.empty());
+}
+
+TEST(Driver_set_target_rpm, channel_not_in_use__is_refused) {
+  TurningBench bench;
+  for (uint8_t channel : {0, 5, 6, 255}) {
+    EXPECT_EQ(bench.driver.set_target_rpm(channel, 1000.0f), TargetResult::REFUSED) << int(channel);
+    EXPECT_EQ(bench.driver.set_target_rpm(channel, NOT_A_NUMBER), TargetResult::REFUSED) << int(channel);
+    EXPECT_FALSE(bench.driver.is_rpm_controlled(channel)) << int(channel);
+  }
+  bench.update();
+  EXPECT_FALSE(bench.chip.is_in_rpm_mode(5));
+}
+
+TEST(Driver_set_target_rpm, below_the_lowest_target__is_refused_and_keeps_the_percentage) {
+  TurningBench bench;
+  bench.driver.set_duty(2, 77);
+  EXPECT_EQ(bench.driver.set_target_rpm(2, 200.0f), TargetResult::REFUSED);
+  bench.update();
+  EXPECT_EQ(bench.chip.effective_duty(2), 77);
+}
+
+TEST(Driver_set_target_rpm, below_the_lowest_target__is_refused_and_keeps_the_old_target) {
+  HandedOverBench bench;
+  EXPECT_EQ(bench.driver.set_target_rpm(2, 0.0f), TargetResult::REFUSED);
+  bench.update();
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+  EXPECT_EQ(bench.chip.applied_targets[1], 1966);
+}
+
+TEST(Driver_set_target_rpm, not_a_number_or_above_16000__gives_full_speed) {
+  for (float rpm : {NOT_A_NUMBER, 16001.0f}) {
+    TurningBench from_percentage;
+    from_percentage.driver.set_duty(2, 77);
+    EXPECT_EQ(from_percentage.driver.set_target_rpm(2, rpm), TargetResult::FULL_SPEED);
+    from_percentage.update();
+    EXPECT_EQ(from_percentage.chip.effective_duty(2), 255);
+
+    HandedOverBench from_target;
+    EXPECT_EQ(from_target.driver.set_target_rpm(2, rpm), TargetResult::FULL_SPEED);
+    from_target.update();
+    EXPECT_EQ(from_target.chip.effective_duty(2), 255);
+    EXPECT_FALSE(from_target.driver.is_rpm_controlled(2));
+  }
+}
+
+TEST(Driver_set_target_rpm, before_the_first_update__starts_at_full_speed_and_is_handed_over_by_the_second) {
+  Bench bench;
+  for (uint8_t channel : ALL_CHANNELS)
+    bench.chip.set_count(channel, 1500);
+  EXPECT_EQ(bench.driver.set_target_rpm(2, 1000.0f), TargetResult::ACCEPTED);
+  EXPECT_EQ(bench.driver.run_update(0), UpdateResult::STARTED);
+  for (uint8_t channel : ALL_CHANNELS)
+    EXPECT_EQ(bench.chip.effective_duty(channel), 255) << "channel " << int(channel);
+  EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+  EXPECT_EQ(bench.driver.run_update(1000), UpdateResult::OK);
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+}
+
+// --- run_update: handover ---
+
+TEST(Driver_run_update, target_and_fan_turning__chip_holds_the_target) {
+  Settings settings = rack_settings();
+  settings.min_drive = 128;
+  TurningBench bench(settings);
+  for (uint8_t offset : {5, 6, 7, 8})  // left behind by other firmware
+    bench.chip.registers[0x40 + offset] = 0;
+  bench.driver.set_target_rpm(2, 1000.0f);
+  EXPECT_EQ(bench.update(), UpdateResult::OK);
+
+  const auto &registers = bench.chip.registers;
+  EXPECT_EQ(registers[0x42], 0x83);
+  EXPECT_EQ(registers[0x43], 0x28);
+  EXPECT_EQ(registers[0x45], 0x2A);
+  EXPECT_EQ(registers[0x46], 0x19);
+  EXPECT_EQ(registers[0x47], 0x10);
+  EXPECT_EQ(registers[0x48], 128);
+  EXPECT_EQ(registers[0x4C], 0x70);
+  EXPECT_EQ(registers[0x4D], 0x3D);
+  EXPECT_EQ(bench.chip.applied_targets[1], 1966);
+}
+
+TEST(Driver_run_update, target_and_fan_turning__only_that_channel_is_rpm_controlled) {
+  HandedOverBench bench;
+  for (uint8_t channel : ALL_CHANNELS) {
+    EXPECT_EQ(bench.driver.is_rpm_controlled(channel), channel == 2) << int(channel);
+    EXPECT_EQ(bench.chip.is_in_rpm_mode(channel), channel == 2) << int(channel);
+  }
+}
+
+TEST(Driver_run_update, handover__switches_rpm_mode_on_last_and_writes_no_speed) {
+  TurningBench bench;
+  bench.driver.set_duty(2, 77);
+  bench.update();
+  bench.driver.set_target_rpm(2, 1000.0f);
+  bench.update();
+  std::vector<uint8_t> addresses;
+  for (const auto &[address, value] : writes_to_channel(bench.chip, 2))
+    addresses.push_back(address);
+  ASSERT_FALSE(addresses.empty());
+  EXPECT_EQ(addresses.back(), 0x42);
+  EXPECT_EQ(std::count(addresses.begin(), addresses.end(), 0x42), 1);
+  EXPECT_EQ(std::count(addresses.begin(), addresses.end(), 0x40), 0);
+  EXPECT_LT(std::find(addresses.begin(), addresses.end(), 0x4C), std::find(addresses.begin(), addresses.end(), 0x4D));
+}
+
+TEST(Driver_run_update, handover__is_read_back) {
+  TurningBench bench;
+  bench.driver.set_target_rpm(2, 1000.0f);
+  bench.update();
+  ASSERT_EQ(writes_to_channel(bench.chip, 2).size(), 8u);
+  expect_writes_of_channel_are_read_back(bench.chip, 2);
+}
+
+namespace {
+
+struct BadSignal {
+  const char *name;
+  uint16_t count;
+  uint8_t stall_status;
+  uint8_t spin_up_status;
+};
+
+constexpr BadSignal BAD_SIGNALS[] = {
+    {"stopped", 8191, 0, 0},          {"too slow", 7841, 0, 0},           {"faster than 16000 RPM", 120, 0, 0},
+    {"stall flag", 1500, 0b00010, 0}, {"spin-up flag", 1500, 0, 0b00010},
+};
+
+}  // namespace
+
+TEST(Driver_run_update, target_without_a_good_signal__gives_full_speed_until_the_fan_turns) {
+  for (const BadSignal &signal : BAD_SIGNALS) {
+    SCOPED_TRACE(signal.name);
+    TurningBench bench;
+    bench.driver.set_duty(2, 77);
+    bench.update();
+    bench.driver.set_target_rpm(2, 1000.0f);
+    bench.counts[1] = signal.count;
+    bench.chip.registers[0x25] = signal.stall_status;
+    bench.chip.registers[0x26] = signal.spin_up_status;
+    EXPECT_EQ(bench.update(), UpdateResult::OK);
+    EXPECT_EQ(writes_to_channel(bench.chip, 2), (Writes{{0x40, 255}}));
+    EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+
+    bench.counts[1] = 1500;
+    EXPECT_EQ(bench.update(), UpdateResult::OK);
+    EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+  }
+}
+
+TEST(Driver_run_update, flags_of_another_channel__do_not_prevent_the_handover) {
+  TurningBench bench;
+  bench.driver.set_target_rpm(2, 1000.0f);
+  bench.chip.registers[0x25] = 0b11101;
+  bench.chip.registers[0x26] = 0b11101;
+  bench.update();
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+}
+
+TEST(Driver_run_update, percentage_and_target_on_different_channels__each_gets_its_own) {
+  HandedOverBench bench;
+  bench.driver.set_duty(1, 77);
+  for (int i = 0; i < 2; i++) {
+    bench.update();
+    EXPECT_EQ(writes_to_channel(bench.chip, 1), (Writes{{0x30, 77}}));
+    EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+    EXPECT_FALSE(bench.driver.is_rpm_controlled(1));
+  }
+}
+
+TEST(Driver_run_update, percentage_then_target_before_the_update__percentage_is_never_written) {
+  TurningBench bench;
+  bench.driver.set_duty(2, 77);
+  bench.driver.set_target_rpm(2, 1000.0f);
+  bench.update();
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+  EXPECT_NE(bench.chip.registers[0x40], 77);
+}
+
+TEST(Driver_run_update, target_then_percentage_before_the_update__rpm_mode_is_never_switched_on) {
+  TurningBench bench;
+  bench.driver.set_target_rpm(2, 1000.0f);
+  bench.driver.set_duty(2, 77);
+  bench.update();
+  EXPECT_EQ(writes_to_channel(bench.chip, 2), (Writes{{0x40, 77}}));
+}
+
+TEST(Driver_run_update, handover_not_stored__returns_failed_and_counts_no_reset) {
+  for (uint8_t address : {0x4C, 0x4D, 0x42}) {
+    SCOPED_TRACE(int(address));
+    TurningBench bench;
+    bench.driver.set_target_rpm(2, 1000.0f);
+    bench.chip.not_stored = address;
+    EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+    EXPECT_EQ(bench.driver.last_failure().kind, Failure::Kind::NOT_STORED);
+    EXPECT_EQ(bench.driver.last_failure().address, address);
+    EXPECT_EQ(bench.driver.get_chip_resets(), 0u);
+    EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+  }
+}
+
+TEST(Driver_run_update, any_transfer_of_a_handover_fails__ends_the_update) {
+  expect_every_failed_transfer_ends_the_update([] {
+    auto bench = std::make_unique<TurningBench>();
+    bench->driver.set_duty(1, 20);
+    bench->driver.set_target_rpm(2, 1000.0f);
+    return bench;
+  });
+}
+
+// --- run_update: handed over ---
+
+TEST(Driver_run_update, handed_over_and_nothing_changed__writes_nothing_to_the_channel) {
+  HandedOverBench bench;
+  EXPECT_EQ(bench.update(), UpdateResult::OK);
+  EXPECT_EQ(writes_to_channel(bench.chip, 2), Writes{});
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+}
+
+TEST(Driver_run_update, same_target_again__writes_nothing_to_the_channel) {
+  HandedOverBench bench;
+  bench.driver.set_target_rpm(2, 1000.0f);
+  EXPECT_EQ(bench.update(), UpdateResult::OK);
+  EXPECT_EQ(writes_to_channel(bench.chip, 2), Writes{});
+}
+
+TEST(Driver_run_update, new_target__writes_only_its_two_bytes) {
+  HandedOverBench bench;
+  bench.driver.set_target_rpm(2, 2000.0f);  // count 983
+  EXPECT_EQ(bench.update(), UpdateResult::OK);
+  EXPECT_EQ(writes_to_channel(bench.chip, 2), (Writes{{0x4C, 0xB8}, {0x4D, 0x1E}}));
+  EXPECT_EQ(bench.chip.applied_targets[1], 983);
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+  EXPECT_EQ(bench.update(), UpdateResult::OK);
+}
+
+TEST(Driver_run_update, new_target_not_stored__returns_failed_and_counts_no_reset) {
+  HandedOverBench bench;
+  bench.driver.set_target_rpm(2, 2000.0f);
+  bench.chip.not_stored = 0x4D;
+  EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+  EXPECT_EQ(bench.driver.last_failure().kind, Failure::Kind::NOT_STORED);
+  EXPECT_EQ(bench.driver.get_chip_resets(), 0u);
+}
+
+TEST(Driver_run_update, back_to_a_percentage__ends_rpm_mode_and_restores_the_ramp) {
+  HandedOverBench bench;
+  bench.driver.set_duty(2, 77);
+  EXPECT_EQ(bench.update(), UpdateResult::OK);
+  EXPECT_EQ(writes_to_channel(bench.chip, 2), (Writes{{0x42, 0x00}, {0x40, 77}, {0x47, 32}, {0x43, 0x68}}));
+  expect_writes_of_channel_are_read_back(bench.chip, 2);
+  EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+
+  EXPECT_EQ(bench.update(), UpdateResult::OK);
+  EXPECT_EQ(writes_to_channel(bench.chip, 2), (Writes{{0x40, 77}}));
+}
+
+TEST(Driver_run_update, any_transfer_of_the_way_back_to_a_percentage_fails__ends_the_update) {
+  expect_every_failed_transfer_ends_the_update([] {
+    auto bench = std::make_unique<HandedOverBench>();
+    bench->driver.set_duty(2, 77);
+    return bench;
+  });
+}
+
+TEST(Driver_run_update, target_or_configuration_1_changed_by_itself__counts_as_a_reset) {
+  for (uint8_t address : {0x42, 0x4C, 0x4D}) {
+    SCOPED_TRACE(int(address));
+    HandedOverBench bench;
+    bench.chip.registers[address] ^= 0x80;
+    EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+    EXPECT_EQ(bench.driver.get_chip_resets(), 1u);
+    EXPECT_EQ(bench.driver.last_failure().kind, Failure::Kind::SETTINGS_LOST);
+  }
+}
+
+TEST(Driver_run_update, handed_over_and_an_update_fails__starts_and_hands_over_again) {
+  HandedOverBench bench;
+  bench.chip.fail_transfer(0);
+  EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+  EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+  EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+  EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+  EXPECT_EQ(bench.chip.effective_duty(2), 255);
+  EXPECT_EQ(bench.update(), UpdateResult::OK);
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+}
+
+TEST(Driver_run_update, handed_over_and_the_watchdog_expired__goes_to_full_speed_and_is_handed_over_again) {
+  for (bool clears_rpm_mode : {true, false}) {
+    SCOPED_TRACE(clears_rpm_mode);
+    HandedOverBench bench;
+    bench.chip.expire_watchdog(clears_rpm_mode);
+    EXPECT_EQ(bench.update(), UpdateResult::OK);
+    EXPECT_EQ(bench.driver.get_chip_resets(), 0u);
+    EXPECT_TRUE(bench.driver.take_watchdog_expired());
+    EXPECT_FALSE(bench.driver.take_watchdog_expired());
+    EXPECT_EQ(writes_to_channel(bench.chip, 2), (Writes{{0x42, 0x00}, {0x40, 255}}));
+    EXPECT_EQ(bench.chip.effective_duty(2), 255);
+    EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+
+    EXPECT_EQ(bench.update(), UpdateResult::OK);
+    EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+  }
+}
+
+TEST(Driver_run_update, watchdog_expired_and_a_new_percentage__gets_the_percentage) {
+  HandedOverBench bench;
+  bench.chip.expire_watchdog(true);
+  bench.driver.set_duty(2, 77);
+  EXPECT_EQ(bench.update(), UpdateResult::OK);
+  EXPECT_EQ(bench.chip.effective_duty(2), 77);
+  EXPECT_EQ(bench.chip.registers[0x43], 0x68);
+}
+
+TEST(Driver_set_tach_edges, handed_over_and_target_still_reachable__is_handed_over_with_the_new_count) {
+  HandedOverBench bench;
+  bench.driver.set_tach_edges(5);
+  EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+  EXPECT_EQ(bench.chip.effective_duty(2), 255);
+  EXPECT_EQ(bench.update(), UpdateResult::OK);
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+  EXPECT_EQ(bench.chip.applied_targets[1], 3932);
+  EXPECT_EQ(bench.chip.registers[0x42], 0x8B);
+}
+
+TEST(Driver_set_tach_edges, handed_over_and_target_no_longer_reachable__stays_at_full_speed) {
+  HandedOverBench bench;
+  bench.driver.set_target_rpm(2, 300.0f);
+  bench.update();
+  bench.driver.set_tach_edges(5);
+  EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+  for (int i = 0; i < 3; i++) {
+    EXPECT_EQ(bench.update(), UpdateResult::OK);
+    EXPECT_EQ(bench.chip.effective_duty(2), 255);
+    EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+  }
+}
+
+TEST(Driver_set_paused, handed_over__is_no_longer_rpm_controlled_at_once) {
+  HandedOverBench bench;
+  bench.driver.set_paused(true);
+  EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+  bench.driver.set_paused(false);
+  EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+}
+
+TEST(Driver_set_paused, handed_over_and_resumed_in_time__needs_no_other_handover) {
+  HandedOverBench bench;
+  bench.driver.set_paused(true);
+  EXPECT_EQ(bench.update(), UpdateResult::PAUSED);
+  bench.driver.set_paused(false);
+  EXPECT_EQ(bench.update(), UpdateResult::OK);
+  EXPECT_EQ(writes_to_channel(bench.chip, 2), Writes{});
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
 }
 
 // --- set_tach_edges, set_watchdog ---

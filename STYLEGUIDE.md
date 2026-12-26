@@ -16,7 +16,7 @@
 ## Errors
 
 - A failed transfer is a return value, and it is never ignored. No exceptions.
-- An invalid argument returns false and changes nothing.
+- An invalid argument returns false and changes nothing. The exception is a missing or too high speed: it gives full speed.
 - The core (`registers`, `driver`) does not log. The component does, once per event and not once per update.
 
 ## Python

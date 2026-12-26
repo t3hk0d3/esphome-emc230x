@@ -15,9 +15,10 @@ UpdateResult Driver::run_update(uint32_t now_ms) {
     return UpdateResult::WAITING;
 
   this->last_attempt_ms_ = now_ms;
+  this->last_result_was_ok_ = false;
   this->clear_readings_();
   const bool start = this->start_is_due_;
-  this->last_attempt_failed_ = !(start ? this->start_sequence_() : this->normal_update_());
+  this->last_attempt_failed_ = !(start ? this->start_sequence_() : this->normal_update_(now_ms));
   this->start_is_due_ = this->last_attempt_failed_;
 
   if (this->last_attempt_failed_) {
@@ -29,6 +30,7 @@ UpdateResult Driver::run_update(uint32_t now_ms) {
   if (start)
     return UpdateResult::STARTED;  // not yet a sign of a healthy chip: it may be resetting again and again
   this->last_ok_ms_ = now_ms;
+  this->last_result_was_ok_ = true;
   this->lost_ = false;
   return UpdateResult::OK;
 }
@@ -36,8 +38,26 @@ UpdateResult Driver::run_update(uint32_t now_ms) {
 bool Driver::set_duty(uint8_t channel, uint8_t duty) {
   if (!this->is_in_use_(channel))
     return false;
-  this->duties_[channel - 1] = duty;
+  this->channels_[channel - 1].wants_target = false;
+  this->channels_[channel - 1].duty = duty;
   return true;
+}
+
+TargetResult Driver::set_target_rpm(uint8_t channel, float rpm) {
+  if (!this->is_in_use_(channel))
+    return TargetResult::REFUSED;
+  const TargetResult result = target_from_rpm(rpm, this->settings_.tach_edges, this->settings_.tach_multiplier).result;
+  if (result == TargetResult::FULL_SPEED)
+    this->set_duty(channel, DUTY_FULL);
+  if (result == TargetResult::ACCEPTED) {
+    this->channels_[channel - 1].wants_target = true;
+    this->channels_[channel - 1].target_rpm = rpm;
+  }
+  return result;
+}
+
+bool Driver::is_rpm_controlled(uint8_t channel) const {
+  return this->last_result_was_ok_ && this->is_in_use_(channel) && this->channels_[channel - 1].held_count != 0;
 }
 
 bool Driver::set_tach_edges(uint8_t edges) {
@@ -59,12 +79,14 @@ void Driver::set_watchdog(bool enabled) {
 
 void Driver::set_paused(bool paused) {
   this->paused_ = paused;
-  if (paused)
+  if (paused) {
+    this->last_result_was_ok_ = false;
     this->clear_readings_();
+  }
 }
 
 RpmReading Driver::get_rpm(uint8_t channel) const {
-  return this->is_in_use_(channel) ? this->rpm_[channel - 1] : RpmReading{};
+  return this->is_in_use_(channel) ? this->channels_[channel - 1].rpm : RpmReading{};
 }
 
 bool Driver::is_stalled(uint8_t channel) const {
@@ -83,7 +105,8 @@ bool Driver::is_in_use_(uint8_t channel) const {
 }
 
 void Driver::clear_readings_() {
-  this->rpm_.fill({});
+  for (Channel &channel : this->channels_)
+    channel.rpm = {};
   this->stalled_ = 0;
 }
 
@@ -91,19 +114,26 @@ uint8_t Driver::configuration_() const {
   return CONFIGURATION_NO_BUS_TIMEOUT | (this->settings_.watchdog ? CONFIGURATION_WATCHDOG : 0);
 }
 
-uint8_t Driver::configuration_1_() const {
-  return config1_value(this->settings_.tach_edges, this->settings_.tach_multiplier);
+uint8_t Driver::configuration_1_(bool rpm_mode) const {
+  return rpm_mode ? config1_rpm_mode_value(this->settings_.tach_edges, this->settings_.tach_multiplier)
+                  : config1_value(this->settings_.tach_edges, this->settings_.tach_multiplier);
+}
+
+uint8_t Driver::configuration_2_(bool ramp) const {
+  return CONFIGURATION_2_BASE | (this->settings_.noise_filter ? CONFIGURATION_2_NOISE_FILTER : 0) |
+         (ramp ? CONFIGURATION_2_RAMP : 0);
+}
+
+uint8_t Driver::max_step_() const {
+  return this->settings_.ramp_time_ms != 0 ? ramp_step(this->settings_.ramp_time_ms) : MAX_STEP_DEFAULT;
 }
 
 bool Driver::start_sequence_() {
   const Settings &settings = this->settings_;
   const uint8_t configuration = this->configuration_();
-  const uint8_t configuration_1 = this->configuration_1_();
-  const uint8_t configuration_2_no_ramp =
-      CONFIGURATION_2_BASE | (settings.noise_filter ? CONFIGURATION_2_NOISE_FILTER : 0);
-  const bool ramp = settings.ramp_time_ms != 0;
-  const uint8_t configuration_2 = configuration_2_no_ramp | (ramp ? CONFIGURATION_2_RAMP : 0);
-  const uint8_t max_step = ramp ? ramp_step(settings.ramp_time_ms) : MAX_STEP_DEFAULT;
+  const uint8_t configuration_1 = this->configuration_1_(false);
+  const uint8_t configuration_2 = this->configuration_2_(settings.ramp_time_ms != 0);
+  const uint8_t max_step = this->max_step_();
   const uint8_t alerts = settings.fan_alerts ? settings.channels_in_use : 0;
   const uint8_t base = static_cast<uint8_t>(settings.pwm_frequency);
   const uint8_t base_45 = base << 2 | base;
@@ -117,10 +147,12 @@ bool Driver::start_sequence_() {
       !this->write_(REG_PWM_OUTPUT_TYPE, 0))
     return false;
   for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
-    if (!this->write_(channel_register(channel, REG_FAN_CONFIGURATION_2), configuration_2_no_ramp) ||
+    if (!this->write_(channel_register(channel, REG_FAN_CONFIGURATION_2), this->configuration_2_(false)) ||
         !this->write_(channel_register(channel, REG_FAN_CONFIGURATION_1), configuration_1) ||
         !this->write_(channel_register(channel, REG_FAN_SETTING), DUTY_FULL))
       return false;
+    this->channels_[channel - 1].held_count = 0;
+    this->channels_[channel - 1].has_rpm_settings = false;
   }
 
   if (!this->write_(REG_PWM_BASE_45, base_45) || !this->write_(REG_PWM_BASE_123, base_123) ||
@@ -146,22 +178,22 @@ bool Driver::start_sequence_() {
          this->check_(REG_FAN_INTERRUPT_ENABLE, CHANNELS_MASK, alerts, NOT_STORED);
 }
 
-bool Driver::normal_update_() {
+bool Driver::normal_update_(uint32_t now_ms) {
   // A chip that reset by itself answers normally, but its watchdog is off and its tach settings are wrong.
-  constexpr auto SETTINGS_LOST = Failure::Kind::SETTINGS_LOST;
-  if (!this->check_(REG_CONFIGURATION, CONFIGURATION_MASK, this->configuration_(), SETTINGS_LOST))
+  if (!this->check_(REG_CONFIGURATION, CONFIGURATION_MASK, this->configuration_(), Failure::Kind::SETTINGS_LOST))
     return false;
 
   uint8_t status[3];  // of the chip, stall and spin-up; all cleared by reading
   if (!this->read_(REG_FAN_STATUS, status, sizeof(status)))
     return false;
-  if (status[0] & STATUS_WATCHDOG_EXPIRED)
+  const bool watchdog_expired = status[0] & STATUS_WATCHDOG_EXPIRED;
+  if (watchdog_expired)
     this->watchdog_expired_ = true;
   this->stalled_ = status[1];
+  const uint8_t bad_signals = status[1] | status[2];
 
   for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
-    if (this->is_in_use_(channel) && !this->check_(channel_register(channel, REG_FAN_CONFIGURATION_1), 0xFF,
-                                                   this->configuration_1_(), SETTINGS_LOST))
+    if (this->is_in_use_(channel) && !this->check_channel_(channel, watchdog_expired))
       return false;
   }
 
@@ -171,17 +203,114 @@ bool Driver::normal_update_() {
     uint8_t tach[2];  // the high byte first: reading it latches the low byte (6.1)
     if (!this->read_(channel_register(channel, REG_TACH_READING), tach, sizeof(tach)))
       return false;
-    this->rpm_[channel - 1] =
-        rpm_from_count(count_from_bytes(tach[0], tach[1]), this->settings_.tach_edges, this->settings_.tach_multiplier);
+    const uint16_t count = count_from_bytes(tach[0], tach[1]);
+    const RpmReading rpm = rpm_from_count(count, this->settings_.tach_edges, this->settings_.tach_multiplier);
+    const bool plausible =
+        rpm.state == RpmState::TURNING && rpm.rpm <= MAX_TARGET_RPM && !(bad_signals & (1 << (channel - 1)));
+    this->channels_[channel - 1].rpm = rpm;
+    this->channels_[channel - 1].tach.add(count, plausible, now_ms);
   }
 
   // Last, so that a fan is only slowed down by an update in which the chip has proved that it can be read.
   for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
-    if (this->is_in_use_(channel) &&
-        !this->write_(channel_register(channel, REG_FAN_SETTING), this->duties_[channel - 1]))
+    if (this->is_in_use_(channel) && !this->write_channel_(channel, watchdog_expired))
       return false;
   }
   return true;
+}
+
+bool Driver::check_channel_(uint8_t channel, bool watchdog_expired) {
+  constexpr auto SETTINGS_LOST = Failure::Kind::SETTINGS_LOST;
+  const uint16_t held_count = this->channels_[channel - 1].held_count;
+  const bool rpm_mode = held_count != 0;
+  // The watchdog ends RPM mode (4.11). That is no loss of settings.
+  const uint8_t mask = rpm_mode && watchdog_expired ? 0xFF & ~CONFIGURATION_1_RPM_MODE : 0xFF;
+  if (!this->check_(channel_register(channel, REG_FAN_CONFIGURATION_1), mask, this->configuration_1_(rpm_mode) & mask,
+                    SETTINGS_LOST))
+    return false;
+  return !rpm_mode ||
+         (this->check_(channel_register(channel, REG_TARGET_LOW), TARGET_LOW_MASK, target_low_byte(held_count),
+                       SETTINGS_LOST) &&
+          this->check_(channel_register(channel, REG_TARGET_HIGH), 0xFF, target_high_byte(held_count), SETTINGS_LOST));
+}
+
+bool Driver::write_channel_(uint8_t channel, bool watchdog_expired) {
+  const Channel &state = this->channels_[channel - 1];
+  const bool handed_over = state.held_count != 0;
+
+  if (!state.wants_target) {
+    if (handed_over ? !this->end_rpm_mode_(channel, state.duty)
+                    : !this->write_(channel_register(channel, REG_FAN_SETTING), state.duty))
+      return false;
+    return !state.has_rpm_settings || this->restore_ramp_(channel);
+  }
+
+  // Not accepted if the tach settings have changed since it was set
+  const Target target = target_from_rpm(state.target_rpm, this->settings_.tach_edges, this->settings_.tach_multiplier);
+  if (handed_over && (watchdog_expired || target.result != TargetResult::ACCEPTED))
+    return this->end_rpm_mode_(channel, DUTY_FULL);
+  if (handed_over)
+    return target.count == state.held_count || this->write_target_(channel, target.count);
+  if (target.result == TargetResult::ACCEPTED && state.tach.is_good())
+    return this->hand_over_(channel, target.count);
+  return this->write_(channel_register(channel, REG_FAN_SETTING), DUTY_FULL);
+}
+
+bool Driver::hand_over_(uint8_t channel, uint16_t count) {
+  constexpr auto NOT_STORED = Failure::Kind::NOT_STORED;
+  const uint8_t gain = channel_register(channel, REG_GAIN);
+  const uint8_t spin_up = channel_register(channel, REG_SPIN_UP);
+  const uint8_t max_step = channel_register(channel, REG_MAX_STEP);
+  const uint8_t min_drive = channel_register(channel, REG_MIN_DRIVE);
+  const uint8_t configuration_2 = channel_register(channel, REG_FAN_CONFIGURATION_2);
+  const uint8_t configuration_1 = channel_register(channel, REG_FAN_CONFIGURATION_1);
+
+  // The ramp goes, so that full speed comes at once whenever RPM mode ends. RPM mode comes last, when the chip has a
+  // target.
+  this->channels_[channel - 1].has_rpm_settings = true;
+  if (!this->write_(gain, GAIN_DEFAULT) || !this->write_(spin_up, SPIN_UP_DEFAULT) ||
+      !this->write_(max_step, MAX_STEP_DEFAULT) || !this->write_(min_drive, this->settings_.min_drive) ||
+      !this->write_(configuration_2, this->configuration_2_(false)) || !this->write_target_(channel, count) ||
+      !this->write_(configuration_1, this->configuration_1_(true)))
+    return false;
+  return this->check_(gain, GAIN_MASK, GAIN_DEFAULT, NOT_STORED) &&
+         this->check_(spin_up, 0xFF, SPIN_UP_DEFAULT, NOT_STORED) &&
+         this->check_(max_step, MAX_STEP_MASK, MAX_STEP_DEFAULT, NOT_STORED) &&
+         this->check_(min_drive, 0xFF, this->settings_.min_drive, NOT_STORED) &&
+         this->check_(configuration_2, CONFIGURATION_2_MASK, this->configuration_2_(false), NOT_STORED) &&
+         this->check_(configuration_1, 0xFF, this->configuration_1_(true), NOT_STORED);
+}
+
+bool Driver::write_target_(uint8_t channel, uint16_t count) {
+  constexpr auto NOT_STORED = Failure::Kind::NOT_STORED;
+  const uint8_t low = channel_register(channel, REG_TARGET_LOW);
+  const uint8_t high = channel_register(channel, REG_TARGET_HIGH);
+  this->channels_[channel - 1].held_count = count;
+  return this->write_(low, target_low_byte(count)) && this->write_(high, target_high_byte(count)) &&
+         this->check_(low, TARGET_LOW_MASK, target_low_byte(count), NOT_STORED) &&
+         this->check_(high, 0xFF, target_high_byte(count), NOT_STORED);
+}
+
+bool Driver::end_rpm_mode_(uint8_t channel, uint8_t duty) {
+  constexpr auto NOT_STORED = Failure::Kind::NOT_STORED;
+  const uint8_t configuration_1 = channel_register(channel, REG_FAN_CONFIGURATION_1);
+  const uint8_t setting = channel_register(channel, REG_FAN_SETTING);
+  this->channels_[channel - 1].held_count = 0;
+  // The chip falls back to the last speed it was given (4.1), so nothing may come between these two.
+  return this->write_(configuration_1, this->configuration_1_(false)) && this->write_(setting, duty) &&
+         this->check_(configuration_1, 0xFF, this->configuration_1_(false), NOT_STORED) &&
+         this->check_(setting, 0xFF, duty, NOT_STORED);
+}
+
+bool Driver::restore_ramp_(uint8_t channel) {
+  constexpr auto NOT_STORED = Failure::Kind::NOT_STORED;
+  const uint8_t max_step = channel_register(channel, REG_MAX_STEP);
+  const uint8_t configuration_2 = channel_register(channel, REG_FAN_CONFIGURATION_2);
+  const uint8_t configuration_2_value = this->configuration_2_(this->settings_.ramp_time_ms != 0);
+  this->channels_[channel - 1].has_rpm_settings = false;
+  return this->write_(max_step, this->max_step_()) && this->write_(configuration_2, configuration_2_value) &&
+         this->check_(max_step, MAX_STEP_MASK, this->max_step_(), NOT_STORED) &&
+         this->check_(configuration_2, CONFIGURATION_2_MASK, configuration_2_value, NOT_STORED);
 }
 
 bool Driver::write_(uint8_t address, uint8_t value) {
