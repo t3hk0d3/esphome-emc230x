@@ -1,0 +1,240 @@
+"""YAML that must be accepted or refused, checked with the installed ESPHome."""
+
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import subprocess
+
+import pytest
+
+COMPONENTS = Path(__file__).resolve().parents[2]
+
+HEADER = f"""
+esphome:
+  name: emc230x-test
+esp32:
+  board: esp32-c6-devkitc-1
+  framework:
+    type: esp-idf
+logger:
+external_components:
+  - source:
+      type: local
+      path: {COMPONENTS}
+i2c:
+  sda: 19
+  scl: 18
+  scan: false
+"""
+
+SMALLEST = """
+emc230x:
+  id: chip
+  model: EMC2305
+  address: 0x4D
+  update_interval: 1s
+"""
+
+ALL_KEYS = """
+emc230x:
+  id: chip
+  model: EMC2305
+  address: 0x4D
+  update_interval: never
+  channels: [1, 2, 3, 4]
+  watchdog: false
+  pwm_frequency: 19.5kHz
+  tach_edges: 3
+  tach_multiplier: 4
+  ramp_time: 0.8s
+  noise_filter: false
+  fan_alerts: true
+output:
+  - platform: emc230x
+    emc230x_id: chip
+    id: pwm_2
+    channel: 2
+sensor:
+  - platform: emc230x
+    emc230x_id: chip
+    channel: 2
+    name: "Fan 2 RPM"
+  - platform: emc230x
+    emc230x_id: chip
+    type: failed_transfers
+    name: "Failed Transfers"
+  - platform: emc230x
+    emc230x_id: chip
+    type: chip_resets
+    name: "Chip Resets"
+binary_sensor:
+  - platform: emc230x
+    emc230x_id: chip
+    channel: 2
+    name: "Fan 2 Stall"
+"""
+
+TWO_CHIPS = """
+emc230x:
+  - id: chip_a
+    model: EMC2305
+    address: 0x4D
+    update_interval: never
+    tach_edges: 3
+  - id: chip_b
+    model: EMC2305
+    address: 0x4C
+    update_interval: 2s
+    channels: [5]
+sensor:
+  - platform: emc230x
+    emc230x_id: chip_a
+    channel: 1
+    name: "A 1"
+  - platform: emc230x
+    emc230x_id: chip_b
+    channel: 5
+    name: "B 5"
+"""
+
+NOT_IN_USE = "Channel 5 is not in the channels list of chip"
+CHANNELS_1_TO_4 = SMALLEST + "  channels: [1, 2, 3, 4]\n"
+
+
+def without(key: str) -> str:
+    return "\n".join(line for line in SMALLEST.splitlines() if key not in line)
+
+
+def platform(kind: str, keys: str) -> str:
+    return CHANNELS_1_TO_4 + f"{kind}:\n  - platform: emc230x\n    emc230x_id: chip\n    {keys}\n"
+
+
+ACCEPTED = {
+    "smallest": SMALLEST,
+    "all_keys": ALL_KEYS,
+    "two_chips": TWO_CHIPS,
+    "update_interval_3s": SMALLEST.replace("1s", "3s"),
+    "update_interval_5s_watchdog_off": SMALLEST.replace("1s", "5s") + "  watchdog: false\n",
+    "ramp_time_0s": SMALLEST + "  ramp_time: 0s\n",
+    "ramp_time_0.5s": SMALLEST + "  ramp_time: 0.5s\n",
+    "ramp_time_25.5s": SMALLEST + "  ramp_time: 25.5s\n",
+    "pwm_frequency_4.9kHz": SMALLEST + "  pwm_frequency: 4.9kHz\n",
+    "pwm_frequency_2.4kHz": SMALLEST + "  pwm_frequency: 2.4kHz\n",
+}
+
+# name: (YAML, the error). ESPHome also prints the YAML it refuses, so a key name alone would prove nothing.
+REFUSED = {
+    "no_update_interval": (without("update_interval"), "'update_interval' is a required option"),
+    "no_address": (without("address"), "'address' is a required option"),
+    "no_model": (without("model"), "'model' is a required option"),
+    "model_emc2301": (SMALLEST.replace("EMC2305", "EMC2301"), "Unknown value 'EMC2301'"),
+    "update_interval_5s_watchdog_on": (SMALLEST.replace("1s", "5s"), "the watchdog would expire between updates"),
+    "channels_empty": (SMALLEST + "  channels: []\n", "length of value must be at least 1"),
+    "channels_with_6": (SMALLEST + "  channels: [1, 6]\n", "value must be at most 5"),
+    "channels_with_0": (SMALLEST + "  channels: [0]\n", "value must be at least 1"),
+    "channels_with_1_twice": (SMALLEST + "  channels: [1, 1]\n", "Channel 1 is listed more than once"),
+    "tach_edges_4": (SMALLEST + "  tach_edges: 4\n", "Unknown value '4'"),
+    "tach_multiplier_3": (SMALLEST + "  tach_multiplier: 3\n", "Unknown value '3'"),
+    "ramp_time_0.3s": (SMALLEST + "  ramp_time: 0.3s\n", "must be 0s, or 0.5s to 25.5s"),
+    "ramp_time_26s": (SMALLEST + "  ramp_time: 26s\n", "must be 0s, or 0.5s to 25.5s"),
+    "pwm_frequency_25kHz": (SMALLEST + "  pwm_frequency: 25kHz\n", "must be 26kHz, 19.5kHz, 4.9kHz or 2.4kHz"),
+    "output_channel_not_in_use": (platform("output", "id: pwm\n    channel: 5"), NOT_IN_USE),
+    "sensor_channel_not_in_use": (platform("sensor", "name: RPM\n    channel: 5"), NOT_IN_USE),
+    "binary_sensor_channel_not_in_use": (platform("binary_sensor", "name: Stall\n    channel: 5"), NOT_IN_USE),
+    "rpm_sensor_without_channel": (platform("sensor", "name: RPM"), "'channel' is a required option"),
+    "failed_transfers_sensor_with_channel": (
+        platform("sensor", "name: Failed\n    type: failed_transfers\n    channel: 1"),
+        "[channel] is an invalid option",
+    ),
+}
+
+
+def run_esphome(folder: Path, yaml: str, *command: str) -> subprocess.CompletedProcess:
+    """Runs without network, so that ESPHome cannot download anything."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "test.yaml").write_text(HEADER + yaml)
+    return subprocess.run(
+        ["unshare", "-rn", "esphome", *command, "test.yaml"],
+        cwd=folder,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=240,
+        check=False,
+    )
+
+
+@pytest.fixture(scope="session")
+def checked(tmp_path_factory) -> dict[str, subprocess.CompletedProcess]:
+    """The result of `esphome config` for every case. ESPHome starts slowly, so four run at a time."""
+    folder = tmp_path_factory.mktemp("config")
+    cases = ACCEPTED | {name: yaml for name, (yaml, _) in REFUSED.items()}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = pool.map(lambda case: run_esphome(folder / case[0], case[1], "config"), cases.items())
+        return dict(zip(cases, results))
+
+
+@pytest.mark.parametrize("name", ACCEPTED)
+def test_config__is_accepted(checked, name):
+    assert checked[name].returncode == 0, checked[name].stdout
+
+
+@pytest.mark.parametrize("name", REFUSED)
+def test_config__is_refused_with_a_message(checked, name):
+    result = checked[name]
+    assert result.returncode != 0, result.stdout
+    assert "Failed config" in result.stdout, result.stdout
+    assert REFUSED[name][1] in result.stdout, result.stdout
+
+
+def generated_code(folder: Path, yaml: str) -> str:
+    result = run_esphome(folder, yaml, "compile", "--only-generate")
+    assert result.returncode == 0, result.stdout
+    (main,) = folder.glob(".esphome/build/*/src/main.cpp")
+    return main.read_text()
+
+
+@pytest.fixture(scope="session")
+def generated(tmp_path_factory) -> dict[str, str]:
+    """The generated main.cpp of both configurations."""
+    folder = tmp_path_factory.mktemp("generated")
+    cases = {"all_keys": ALL_KEYS, "two_chips": TWO_CHIPS}
+    with ThreadPoolExecutor() as pool:
+        return dict(zip(cases, pool.map(lambda case: generated_code(folder / case[0], case[1]), cases.items())))
+
+
+@pytest.mark.parametrize(
+    "expected",
+    [
+        ".channels_in_use = 0x0F",
+        ".watchdog = false",
+        ".pwm_frequency = emc230x::PwmFrequency::HZ_19531",
+        ".tach_edges = 3",
+        ".tach_multiplier = 4",
+        ".ramp_time_ms = 800",
+        ".noise_filter = false",
+        ".fan_alerts = true",
+        "chip->set_update_interval(4294967295UL)",
+        "chip->set_i2c_address(0x4D)",
+        "chip->set_rpm_sensor(2, ",
+        "chip->set_stall_binary_sensor(2, ",
+        "chip->set_failed_transfers_sensor(",
+        "chip->set_chip_resets_sensor(",
+    ],
+)
+def test_generated_code__passes_all_keys_on(generated, expected):
+    assert expected in generated["all_keys"]
+
+
+@pytest.mark.parametrize(
+    "expected",
+    [
+        ".tach_edges = 3",
+        ".tach_edges = 5",
+        ".channels_in_use = 0x1F",
+        ".channels_in_use = 0x10",
+        "chip_a->set_rpm_sensor(1, ",
+        "chip_b->set_rpm_sensor(5, ",
+    ],
+)
+def test_generated_code__keeps_two_chips_apart(generated, expected):
+    assert expected in generated["two_chips"]

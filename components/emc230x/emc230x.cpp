@@ -1,0 +1,129 @@
+#include "emc230x.h"
+
+#include <cinttypes>
+#include <cmath>
+
+#include "esphome/core/hal.h"
+#include "esphome/core/log.h"
+
+namespace esphome::emc230x {
+
+static const char *const TAG = "emc230x";
+
+UpdateResult EMC230xComponent::run_update() {
+  const bool was_lost = this->driver_.is_lost();
+  const UpdateResult result = this->driver_.run_update(millis());
+  this->log_result_(result, was_lost);
+  this->publish_();
+  return result;
+}
+
+void EMC230xComponent::set_duty(uint8_t channel, uint8_t duty) {
+  if (!this->driver_.set_duty(channel, duty))
+    ESP_LOGE(TAG, "Channel %u is not in use, speed ignored", channel);
+}
+
+void EMC230xComponent::set_watchdog(bool enabled) {
+  ESP_LOGI(TAG, "Watchdog %s from the next update", enabled ? "on" : "off");
+  this->driver_.set_watchdog(enabled);
+}
+
+void EMC230xComponent::set_tach_edges(uint8_t edges) {
+  if (this->driver_.set_tach_edges(edges)) {
+    ESP_LOGI(TAG, "%u tach edges from the next update", edges);
+  } else {
+    ESP_LOGE(TAG, "%u tach edges are not possible, only 3, 5, 7 or 9", edges);
+  }
+}
+
+void EMC230xComponent::set_paused(bool paused) {
+  ESP_LOGI(TAG, "Access to the chip %s", paused ? "stopped" : "resumed");
+  this->driver_.set_paused(paused);
+  if (paused)
+    this->publish_();
+}
+
+// One line per event. A chip that stays away would otherwise fill the log with one line per second.
+void EMC230xComponent::log_result_(UpdateResult result, bool was_lost) {
+  if (this->driver_.take_watchdog_expired())
+    ESP_LOGW(TAG, "The chip's watchdog had expired: all fans were at full speed");
+
+  if (result == UpdateResult::FAILED && !this->failing_) {
+    const Failure &failure = this->driver_.last_failure();
+    switch (failure.kind) {
+      case Failure::Kind::SETTINGS_LOST:
+        ESP_LOGW(TAG, "The chip has lost its settings: register 0x%02X is 0x%02X, not 0x%02X", failure.address,
+                 failure.actual, failure.expected);
+        break;
+      case Failure::Kind::NOT_STORED:
+        ESP_LOGW(TAG, "The chip did not store a setting: register 0x%02X is 0x%02X, not 0x%02X", failure.address,
+                 failure.actual, failure.expected);
+        break;
+      default:
+        ESP_LOGW(TAG, "No answer at register 0x%02X", failure.address);
+        break;
+    }
+    this->failing_ = true;
+    this->status_set_warning();
+  }
+  if (this->driver_.is_lost() && !was_lost)
+    ESP_LOGE(TAG, "Chip lost: no good update for 3 s. Trying again every 5 s");
+  if (result == UpdateResult::OK && this->failing_) {
+    ESP_LOGI(TAG, "The chip works again");
+    this->failing_ = false;
+    this->status_clear_warning();
+  }
+}
+
+void EMC230xComponent::publish_() {
+#ifdef USE_SENSOR
+  for (uint8_t channel = 1; channel <= MAX_CHANNELS; channel++) {
+    sensor::Sensor *sensor = this->rpm_sensors_[channel - 1];
+    if (sensor == nullptr)
+      continue;
+    const RpmReading reading = this->driver_.get_rpm(channel);
+    sensor->publish_state(reading.state == RpmState::NO_READING ? NAN : reading.rpm);
+  }
+  const auto publish_counter = [](sensor::Sensor *sensor, uint32_t count) {
+    if (sensor != nullptr && (!sensor->has_state() || sensor->get_raw_state() != count))
+      sensor->publish_state(count);
+  };
+  publish_counter(this->failed_transfers_sensor_, this->driver_.get_failed_transfers());
+  publish_counter(this->chip_resets_sensor_, this->driver_.get_chip_resets());
+#endif
+#ifdef USE_BINARY_SENSOR
+  for (uint8_t channel = 1; channel <= MAX_CHANNELS; channel++) {
+    binary_sensor::BinarySensor *sensor = this->stall_binary_sensors_[channel - 1];
+    if (sensor == nullptr)
+      continue;
+    if (this->driver_.get_rpm(channel).state == RpmState::NO_READING) {
+      sensor->invalidate_state();
+    } else {
+      sensor->publish_state(this->driver_.is_stalled(channel));
+    }
+  }
+#endif
+}
+
+void EMC230xComponent::dump_config() {
+  static const char *const PWM_FREQUENCIES[] = {"26 kHz", "19.5 kHz", "4.9 kHz", "2.4 kHz"};
+  const Settings &settings = this->settings_;
+  ESP_LOGCONFIG(TAG,
+                "EMC230x:\n"
+                "  Channels: %u, in use: 0x%02X (bit 0 is channel 1)\n"
+                "  Watchdog: %s\n"
+                "  PWM frequency: %s\n"
+                "  Tach: %u edges, multiplier %u, lowest speed %.0f RPM\n"
+                "  Ramp time: %u ms\n"
+                "  Noise filter: %s\n"
+                "  Fan alerts: %s",
+                settings.channel_count, settings.channels_in_use, ONOFF(settings.watchdog),
+                PWM_FREQUENCIES[static_cast<uint8_t>(settings.pwm_frequency)], settings.tach_edges,
+                settings.tach_multiplier,
+                rpm_from_count(MAX_TURNING_COUNT, settings.tach_edges, settings.tach_multiplier).rpm,
+                settings.ramp_time_ms, ONOFF(settings.noise_filter), ONOFF(settings.fan_alerts));
+  LOG_I2C_DEVICE(this);
+  LOG_UPDATE_INTERVAL(this);
+}
+
+}  // namespace esphome::emc230x

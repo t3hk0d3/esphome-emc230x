@@ -1,0 +1,99 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+
+#include "esphome/components/i2c/i2c.h"
+#include "esphome/core/component.h"
+#include "esphome/core/defines.h"
+#ifdef USE_SENSOR
+#include "esphome/components/sensor/sensor.h"
+#endif
+#ifdef USE_BINARY_SENSOR
+#include "esphome/components/binary_sensor/binary_sensor.h"
+#endif
+
+#include "driver.h"
+
+namespace esphome::emc230x {
+
+class I2CRegisterBus final : public RegisterBus {
+ public:
+  explicit I2CRegisterBus(i2c::I2CDevice *device) : device_(device) {}
+  bool read(uint8_t address, uint8_t *data, size_t length) override {
+    return this->device_->read_register(address, data, length) == i2c::ERROR_OK;
+  }
+  bool write(uint8_t address, uint8_t value) override {
+    return this->device_->write_register(address, &value, 1) == i2c::ERROR_OK;
+  }
+
+ protected:
+  i2c::I2CDevice *device_;
+};
+
+/// One EMC230x chip. Channels count from 1, as in the data sheet. All calls belong on ESPHome's main loop.
+///
+/// The chip's watchdog sets every fan to full speed 4 s after the last access, whatever kind of access that was. So
+/// run_update() is the only call that accesses the chip, and there is no setup().
+class EMC230xComponent final : public PollingComponent, public i2c::I2CDevice {
+ public:
+  explicit EMC230xComponent(const Settings &settings)
+      : settings_(settings), bus_adapter_(this), driver_(bus_adapter_, settings) {}
+
+  /// Runs one update: checks the chip, reads speeds and stall flags, writes every duty. The first failure ends it.
+  UpdateResult run_update();
+
+  /// 0-255, sent with the next update. 255 until something sets it.
+  void set_duty(uint8_t channel, uint8_t duty);
+
+  // From the last update, if that returned OK. Otherwise NO_READING and false.
+  RpmReading get_rpm(uint8_t channel) const { return this->driver_.get_rpm(channel); }
+  bool is_stalled(uint8_t channel) const { return this->driver_.is_stalled(channel); }
+
+  /// 3 s without an OK update. The chip is then left alone for 5 s after every failed attempt.
+  bool is_lost() const { return this->driver_.is_lost(); }
+  uint32_t get_failed_transfers() const { return this->driver_.get_failed_transfers(); }
+  /// How often the chip had lost its settings, since boot.
+  uint32_t get_chip_resets() const { return this->driver_.get_chip_resets(); }
+
+  // For tests on the bench; a restart returns to the YAML values. The first two take effect with the next update, which
+  // runs the start sequence.
+  void set_watchdog(bool enabled);
+  void set_tach_edges(uint8_t edges);
+  /// While paused, run_update() makes no access.
+  void set_paused(bool paused);
+
+  // ========== INTERNAL METHODS ==========
+  void update() override { this->run_update(); }
+  void dump_config() override;
+#ifdef USE_SENSOR
+  void set_rpm_sensor(uint8_t channel, sensor::Sensor *sensor) { this->rpm_sensors_[channel - 1] = sensor; }
+  void set_failed_transfers_sensor(sensor::Sensor *sensor) { this->failed_transfers_sensor_ = sensor; }
+  void set_chip_resets_sensor(sensor::Sensor *sensor) { this->chip_resets_sensor_ = sensor; }
+#endif
+#ifdef USE_BINARY_SENSOR
+  void set_stall_binary_sensor(uint8_t channel, binary_sensor::BinarySensor *sensor) {
+    this->stall_binary_sensors_[channel - 1] = sensor;
+  }
+#endif
+
+ protected:
+  void log_result_(UpdateResult result, bool was_lost);
+  void publish_();
+
+  Settings settings_;  // as in the YAML
+  I2CRegisterBus bus_adapter_;
+  Driver driver_;
+  bool failing_{false};  // from the first failed update to the next OK
+
+#ifdef USE_SENSOR
+  std::array<sensor::Sensor *, MAX_CHANNELS> rpm_sensors_{};
+  sensor::Sensor *failed_transfers_sensor_{nullptr};
+  sensor::Sensor *chip_resets_sensor_{nullptr};
+#endif
+#ifdef USE_BINARY_SENSOR
+  std::array<binary_sensor::BinarySensor *, MAX_CHANNELS> stall_binary_sensors_{};
+#endif
+};
+
+}  // namespace esphome::emc230x

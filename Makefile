@@ -27,11 +27,14 @@ $(BUILD)/%.o: %.cpp
 -include $(OBJECTS:.o=.d)
 
 test-yaml:
-	python3 -m pytest -q -p no:cacheprovider $(TEST)
+	python3 -m pytest -q -p no:cacheprovider -p no:asyncio $(TEST)
 
 lint:
 	clang-format --dry-run -Werror $(FORMATTED)
 
-# Without network, so that a build can never download anything unnoticed.
-compile:
-	unshare -rn esphome compile $(EXAMPLES)
+# Without network, so that a build can never download anything unnoticed. At low priority, because ESP-IDF uses every
+# core.
+compile: $(EXAMPLES:%=compile/%)
+
+compile/%:
+	unshare -rn nice -n 15 esphome compile $*
