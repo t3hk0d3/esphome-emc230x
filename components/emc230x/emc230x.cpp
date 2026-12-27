@@ -140,12 +140,14 @@ void EMC230xComponent::dump_config() {
       "  PWM frequency: %s\n"
       "  Tach: %u edges, multiplier %u, lowest speed %.0f RPM\n"
       "  Ramp time: %u ms\n"
+      "  Stagger time: %u ms%s\n"
       "  Noise filter: %s\n"
       "  Fan alerts: %s\n"
       "  Minimum drive for targets: %.0f %%",
       settings.channel_count, settings.channels_in_use, ONOFF(settings.watchdog),
       PWM_FREQUENCIES[static_cast<uint8_t>(settings.pwm_frequency)], settings.tach_edges, settings.tach_multiplier,
       rpm_from_count(MAX_TURNING_COUNT, settings.tach_edges, settings.tach_multiplier).rpm, settings.ramp_time_ms,
+      settings.stagger_time_ms, settings.watchdog ? "" : " (off, because the watchdog is off)",
       ONOFF(settings.noise_filter), ONOFF(settings.fan_alerts), settings.min_drive / 2.55f);
   LOG_I2C_DEVICE(this);
   LOG_UPDATE_INTERVAL(this);

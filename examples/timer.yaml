@@ -30,6 +30,7 @@ emc230x:
   model: EMC2305
   address: 0x4D
   update_interval: 1s
+  stagger_time: 1s  # the default: fans that stand still start one after the other
 
 # For fan:, climate: or your own automations. A channel runs at full speed until something sets its output, and a fan:
 # does that at every start: by default ESPHome starts it switched off. Give it restore_mode: RESTORE_DEFAULT_ON or

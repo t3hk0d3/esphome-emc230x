@@ -29,6 +29,7 @@ CONF_PWM_FREQUENCY = "pwm_frequency"
 CONF_TACH_EDGES = "tach_edges"
 CONF_TACH_MULTIPLIER = "tach_multiplier"
 CONF_RAMP_TIME = "ramp_time"
+CONF_STAGGER_TIME = "stagger_time"
 CONF_NOISE_FILTER = "noise_filter"
 CONF_FAN_ALERTS = "fan_alerts"
 CONF_MIN_DRIVE = "min_drive"
@@ -76,6 +77,25 @@ def validate_ramp_time(value) -> TimePeriodMilliseconds:
     return ramp_time
 
 
+def validate_stagger_time(value) -> TimePeriodMilliseconds:
+    stagger_time = cv.positive_time_period_milliseconds(value)
+    if stagger_time.total_milliseconds != 0 and not 100 <= stagger_time.total_milliseconds <= 5000:
+        raise cv.Invalid("The stagger time must be 0s, or 0.1s to 5s")
+    return stagger_time
+
+
+def validate_stagger_watchdog(config: ConfigType) -> ConfigType:
+    if CONF_STAGGER_TIME not in config:
+        return {**config, CONF_STAGGER_TIME: TimePeriodMilliseconds(seconds=1)}
+    if config[CONF_STAGGER_TIME].total_milliseconds != 0 and not config[CONF_WATCHDOG]:
+        raise cv.Invalid(
+            "stagger_time needs the watchdog. Without it, fans that are still waiting would never start if the updates "
+            "stopped. Remove stagger_time, or set 'watchdog: true'",
+            path=[CONF_STAGGER_TIME],
+        )
+    return config
+
+
 def validate_min_drive(value) -> float:
     min_drive = cv.unbounded_possibly_negative_percentage(value)
     if not 0.1 <= min_drive <= 1.0:
@@ -106,6 +126,8 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_TACH_EDGES, default=5): cv.one_of(3, 5, 7, 9, int=True),
             cv.Optional(CONF_TACH_MULTIPLIER, default=1): cv.one_of(1, 2, 4, 8, int=True),
             cv.Optional(CONF_RAMP_TIME, default="0s"): validate_ramp_time,
+            # 1s by default, filled in below: only a time that somebody has set is refused without the watchdog.
+            cv.Optional(CONF_STAGGER_TIME): validate_stagger_time,
             cv.Optional(CONF_NOISE_FILTER, default=True): cv.boolean,
             cv.Optional(CONF_FAN_ALERTS, default=False): cv.boolean,
             cv.Optional(CONF_MIN_DRIVE, default="20%"): validate_min_drive,
@@ -116,6 +138,7 @@ CONFIG_SCHEMA = cv.All(
     .extend(cv.polling_component_schema(None))
     .extend(i2c.i2c_device_schema(None)),
     validate_interval,
+    validate_stagger_watchdog,
 )
 
 
@@ -168,6 +191,7 @@ async def to_code(config: ConfigType) -> None:
         ("tach_edges", config[CONF_TACH_EDGES]),
         ("tach_multiplier", config[CONF_TACH_MULTIPLIER]),
         ("ramp_time_ms", config[CONF_RAMP_TIME].total_milliseconds),
+        ("stagger_time_ms", config[CONF_STAGGER_TIME].total_milliseconds),
         ("noise_filter", config[CONF_NOISE_FILTER]),
         ("fan_alerts", config[CONF_FAN_ALERTS]),
         ("min_drive", round(config[CONF_MIN_DRIVE] * 255)),

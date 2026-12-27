@@ -46,6 +46,7 @@ emc230x:
   tach_edges: 3
   tach_multiplier: 4
   ramp_time: 0.8s
+  stagger_time: 0s
   noise_filter: false
   fan_alerts: true
   min_drive: 10%
@@ -92,6 +93,7 @@ emc230x:
     address: 0x4D
     update_interval: never
     tach_edges: 3
+    stagger_time: 2.5s
   - id: chip_b
     model: EMC2305
     address: 0x4C
@@ -148,6 +150,10 @@ ACCEPTED = {
     "ramp_time_0s": SMALLEST + "  ramp_time: 0s\n",
     "ramp_time_0.5s": SMALLEST + "  ramp_time: 0.5s\n",
     "ramp_time_25.5s": SMALLEST + "  ramp_time: 25.5s\n",
+    "stagger_time_0s": SMALLEST + "  stagger_time: 0s\n",
+    "stagger_time_0.1s": SMALLEST + "  stagger_time: 0.1s\n",
+    "stagger_time_5s": SMALLEST + "  stagger_time: 5s\n",
+    "stagger_time_missing_watchdog_off": SMALLEST + "  watchdog: false\n",
     "min_drive_10%": SMALLEST + "  min_drive: 10%\n",
     "min_drive_100%": SMALLEST + "  min_drive: 100%\n",
     "number_only_channel": platform("number", "name: Target\n    channel: 1"),
@@ -180,6 +186,12 @@ REFUSED = {
     "tach_multiplier_3": (SMALLEST + "  tach_multiplier: 3\n", "Unknown value '3'"),
     "ramp_time_0.3s": (SMALLEST + "  ramp_time: 0.3s\n", "must be 0s, or 0.5s to 25.5s"),
     "ramp_time_26s": (SMALLEST + "  ramp_time: 26s\n", "must be 0s, or 0.5s to 25.5s"),
+    "stagger_time_0.05s": (SMALLEST + "  stagger_time: 0.05s\n", "must be 0s, or 0.1s to 5s"),
+    "stagger_time_6s": (SMALLEST + "  stagger_time: 6s\n", "must be 0s, or 0.1s to 5s"),
+    "stagger_time_1s_watchdog_off": (
+        SMALLEST + "  stagger_time: 1s\n  watchdog: false\n",
+        "stagger_time needs the watchdog",
+    ),
     "pwm_frequency_25kHz": (SMALLEST + "  pwm_frequency: 25kHz\n", "must be 26kHz, 19.5kHz, 4.9kHz or 2.4kHz"),
     "min_drive_5%": (SMALLEST + "  min_drive: 5%\n", "The minimum drive must be 10% to 100%"),
     "min_drive_101%": (SMALLEST + "  min_drive: 101%\n", "The minimum drive must be 10% to 100%"),
@@ -307,6 +319,7 @@ def generated(tmp_path_factory) -> dict[str, str]:
         ".tach_edges = 3",
         ".tach_multiplier = 4",
         ".ramp_time_ms = 800",
+        ".stagger_time_ms = 0",
         ".noise_filter = false",
         ".fan_alerts = true",
         ".min_drive = 26",
@@ -337,6 +350,8 @@ def test_generated_code__passes_all_keys_on(generated, expected):
         ".channels_in_use = 0x10",
         "chip_a->set_rpm_sensor(1, ",
         "chip_b->set_rpm_sensor(5, ",
+        ".stagger_time_ms = 2500",
+        ".stagger_time_ms = 1000",
         ".min_drive = 51",
         ".min_drive = 255",
         "target_a->traits.set_min_value(280.0f)",
