@@ -69,9 +69,10 @@ A fan draws the most current when it starts from standstill. So that not all of 
 
 - **Stopped** means that the chip drives the channel at 0 %. That is so after power-on, unless a resistor on the board sets another power-on speed, and later whenever you set 0 %.
 - **One update starts at most one fan,** the one that has waited longest. So the real gap is a multiple of the time between two updates. With five stopped fans, one update per second and the default of `1s`, the last fan starts about 4 s after the first.
-- **At its turn** a fan gets the speed you want at that moment.
+- **At its turn** a fan gets the speed you want at that moment. One with a target speed first gets full speed, until it has been measured turning.
+- **Channels that are not in use** wait as well. After power-on they come last, and then run at full speed.
 - **Nobody else waits:** a fan that turns already follows at once, and so does a stopped fan if no other has just started.
-- **If the updates stop,** the chip's watchdog starts the fans that are still waiting, together. That is why nothing is staggered with `watchdog: false`.
+- **If the updates stop,** the chip's watchdog starts the fans that are still waiting, together. That is why nothing is staggered with `watchdog: false` or after `set_watchdog(false)`.
 
 What it cannot do:
 
@@ -237,6 +238,7 @@ If `set_tach_edges()` puts a target below the lowest one, its channel changes to
 The data sheet leaves these open, and they are still to be checked on a real chip:
 
 - Whether the speed register reads 0 for a channel that is off after power-on. The staggered start depends on it.
+- Whether the bus traffic before the first update, or only a speed written to the chip, holds off the watchdog that runs after power-on.
 - What count the chip gives for a stopped fan. The driver expects one near full scale.
 - Whether stalls are detected while the watchdog runs. If not, the stall flag is of no use with `watchdog: true`.
 - Whether `ramp_time: 0.8s` works. It needs a step that one section of the data sheet allows and another does not. `0.9s` is safe.

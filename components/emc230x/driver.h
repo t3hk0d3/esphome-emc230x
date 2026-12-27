@@ -140,7 +140,6 @@ class Driver {
   void wait_(uint8_t channel, uint32_t now_ms);
   uint8_t next_to_start_(uint32_t now_ms) const;
   bool start_fan_(uint8_t channel, uint8_t duty, uint32_t now_ms);
-  bool start_next_fan_(uint32_t now_ms);
   bool hand_over_(uint8_t channel, uint16_t count);
   bool write_target_(uint8_t channel, uint16_t count);
   bool end_rpm_mode_(uint8_t channel, uint8_t duty);
@@ -161,6 +160,9 @@ class Driver {
 
   uint8_t just_started_{0};  // the same; since the last time the stall flags were read
   bool has_started_a_fan_{false};
+  // Channels that the chip's watchdog has set to full speed and that have got no speed since. The data sheet does not
+  // say what their speed registers read until then.
+  uint8_t started_by_watchdog_{0};
   uint32_t last_fan_start_ms_{0};
 
   uint32_t failed_transfers_{0};

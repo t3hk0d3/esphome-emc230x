@@ -39,6 +39,8 @@ class FakeChip : public RegisterBus {
   bool read(uint8_t address, uint8_t *data, size_t length) override {
     if (!this->transfer_(Access::Kind::READ, address, this->registers[address]))
       return false;
+    if (address == 0x24)
+      this->ramping_.fill(false);  // the next update: every ramp has ended
     for (size_t i = 0; i < length; i++) {
       const uint8_t current = address + i;
       data[i] = is_speed(current) ? this->present_speed_(current) : this->registers[current];
@@ -106,6 +108,9 @@ class FakeChip : public RegisterBus {
   bool silent{false};                         // every transfer fails
   bool ramp_is_stuck{false};                  // with the ramp on, the speed never changes
   bool failed_writes_arrive{false};           // a failed write is stored all the same
+  bool slow_ramp{false};                      // with the ramp on, a new speed is only read in the next update
+  bool watchdog_is_hidden{false};             // after the watchdog, the speed registers read as last written, and the
+                                              // first new speed ends its full speed on all channels
   int not_stored{-1};                         // writes to this address are acknowledged and lost
 
  protected:
@@ -117,6 +122,13 @@ class FakeChip : public RegisterBus {
       const bool ramp = this->registers[address + 3] & 0x40;
       if (rpm_mode || (ramp && this->ramp_is_stuck))
         return;
+    }
+    if (is_speed(address) && this->watchdog_is_hidden)
+      this->watchdog_speed_.fill(false);
+    if (is_speed(address) && this->slow_ramp && (this->registers[address + 3] & 0x40) &&
+        value != this->registers[address]) {
+      this->ramping_[(address >> 4) - 3] = true;
+      this->ramp_start_[(address >> 4) - 3] = this->registers[address];
     }
     if (is_speed(address))
       this->watchdog_speed_[(address >> 4) - 3] = false;
@@ -133,6 +145,10 @@ class FakeChip : public RegisterBus {
   /// The speed register always gives the present speed, not what was last written (6.12).
   uint8_t present_speed_(uint8_t address) const {
     const uint8_t channel = (address >> 4) - 2;
+    if (this->ramping_[channel - 1])
+      return this->ramp_start_[channel - 1];
+    if (this->watchdog_is_hidden && this->watchdog_speed_[channel - 1])
+      return this->registers[address];
     return this->watchdog_speed_[channel - 1] || this->is_in_rpm_mode(channel) ? this->effective_duty(channel)
                                                                                : this->registers[address];
   }
@@ -143,6 +159,8 @@ class FakeChip : public RegisterBus {
   }
 
   std::array<bool, 5> watchdog_speed_{};  // full speed set by the watchdog
+  std::array<bool, 5> ramping_{};
+  std::array<uint8_t, 5> ramp_start_{};
   size_t transfers_{0};
   size_t fail_at_{SIZE_MAX};
 };

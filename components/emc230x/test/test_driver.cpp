@@ -1692,6 +1692,135 @@ TEST(Driver_run_update, watchdog_expired_while_fans_wait__nobody_waits_any_more)
     EXPECT_EQ(std::count(writes.begin(), writes.end(), address), 1) << "must not depend on the watchdog any more";
 }
 
+TEST(Driver_run_update, watchdog_expired_before_the_start__no_turning_fan_is_stopped) {
+  for (const bool hidden : {false, true}) {
+    size_t transfers = 1;
+    for (size_t k = 0; k < transfers; k++) {
+      SCOPED_TRACE("transfer " + std::to_string(k) + (hidden ? ", hidden" : ""));
+      StaggerBench bench;
+      bench.chip.watchdog_is_hidden = hidden;
+      bench.chip.expire_watchdog(true);
+      if (k > 0) {  // the first round counts the transfers
+        bench.chip.fail_transfer(k - 1);
+        EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+      }
+      EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+      if (k == 0)
+        transfers = bench.chip.accesses.size() + 1;
+      EXPECT_EQ(bench.speeds(), (Speeds{255, 255, 255, 255, 255}));
+      EXPECT_TRUE(bench.driver.take_watchdog_expired());
+    }
+  }
+}
+
+TEST(Driver_run_update, watchdog_expired_in_a_failed_update__no_turning_fan_is_stopped) {
+  size_t transfers = 1;
+  for (size_t k = 0; k < transfers; k++) {
+    SCOPED_TRACE("transfer " + std::to_string(k));
+    AllStoppedBench bench;
+    bench.set_all(80);
+    bench.update();
+    bench.chip.watchdog_is_hidden = true;
+    bench.chip.expire_watchdog(true);
+    bench.chip.accesses.clear();
+    if (k > 0) {
+      bench.chip.fail_transfer(k - 1);
+      EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+    }
+    bench.update();
+    if (k == 0)
+      transfers = bench.chip.accesses.size() + 1;
+    bench.update();
+    EXPECT_EQ(bench.speeds(), (Speeds{80, 80, 80, 80, 80}));
+  }
+}
+
+TEST(Driver_run_update, chip_resets_after_an_expired_watchdog__fans_are_staggered_again) {
+  AllTurningBench bench;
+  bench.chip.expire_watchdog(true);
+  EXPECT_EQ(bench.update(), UpdateResult::OK);
+  bench.chip.reset();
+  EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+  expect_staggered_starts(bench, 6);
+}
+
+TEST(Driver_run_update, watchdog_expired_in_a_failed_update__fans_already_stopped_again_do_not_start_together) {
+  size_t transfers = 1;
+  for (size_t k = 0; k < transfers; k++) {
+    SCOPED_TRACE("transfer " + std::to_string(k));
+    AllStoppedBench bench;
+    bench.chip.expire_watchdog(true);
+    bench.chip.accesses.clear();
+    if (k == 0) {
+      bench.update();
+      transfers = bench.chip.accesses.size() + 1;
+      continue;
+    }
+    bench.chip.fail_transfer(k - 1);
+    EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+    const Speeds before = bench.speeds();
+    EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+    const Speeds after = bench.speeds();
+    for (size_t index = 0; index < after.size(); index++)
+      EXPECT_EQ(after[index] != 0, before[index] != 0) << "channel " << index + 1;
+  }
+}
+
+TEST(Driver_run_update, watchdog_expired_in_a_failed_update_and_the_chip_resets__fans_are_staggered) {
+  AllTurningBench bench;
+  bench.chip.expire_watchdog(true);
+  bench.chip.fail_transfer(2);  // after the status has been read
+  EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+  bench.chip.reset();
+  expect_staggered_starts(bench, 6);
+}
+
+TEST(Driver_run_update, chip_resets_right_after_a_start_with_an_expired_watchdog__fans_are_staggered) {
+  StaggerBench bench;
+  bench.chip.expire_watchdog(true);
+  EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+  bench.chip.reset();
+  EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+  expect_staggered_starts(bench, 6);
+}
+
+TEST(Driver_run_update, watchdog_expired_while_a_fan_with_a_target_waits__gets_full_speed_before_the_handover) {
+  StaggerBench bench;
+  bench.driver.set_target_rpm(2, 1000.0f);
+  bench.update();
+  bench.chip.expire_watchdog(true);
+  bench.chip.set_count(2, 1500);
+  EXPECT_EQ(bench.update(5000), UpdateResult::OK);
+  EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+  EXPECT_EQ(bench.chip.registers[0x40], 255);
+  bench.chip.set_count(2, 1501);
+  bench.update();
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+}
+
+TEST(Driver_run_update, unused_channel_starts_with_a_ramp__is_no_failure) {
+  Settings settings = StaggerBench::settings();
+  settings.channels_in_use = 0b00111;
+  settings.ramp_time_ms = 800;
+  StaggerBench bench(settings);
+  bench.chip.slow_ramp = true;
+  EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+  for (int i = 0; i < 6; i++)
+    EXPECT_EQ(bench.update(), UpdateResult::OK) << "at " << bench.now;
+  EXPECT_EQ(bench.speeds(), (Speeds{255, 255, 255, 255, 255}));
+}
+
+TEST(Driver_run_update, all_fans_are_to_stay_stopped__start_sequence_still_writes_their_speed) {
+  // Only that ends the watchdog that runs after power-on (4.11.1).
+  StaggerBench bench;
+  for (uint8_t channel : ALL_CHANNELS)
+    bench.driver.set_duty(channel, 0);
+  EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+  const std::vector<uint8_t> writes = bench.chip.written_addresses();
+  EXPECT_EQ(std::count_if(writes.begin(), writes.end(), FakeChip::is_speed), 5);
+  EXPECT_EQ(bench.speeds(), (Speeds{0, 0, 0, 0, 0}));
+}
+
 TEST(Driver_run_update, chip_resets_to_0__fans_start_one_after_the_other_again) {
   AllTurningBench bench;
   bench.chip.reset();
