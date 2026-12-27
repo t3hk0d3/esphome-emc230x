@@ -57,6 +57,8 @@ binary_sensor:
     name: "Fan 1 Stall"
 ```
 
+`@main` is the newest state. To stay on one version, name a [release](https://github.com/t3hk0d3/esphome-emc230x/releases) instead, for example `@v0.2.0`. The README of that version lists the keys it knows.
+
 `scan: false` matters: a bus scan touches the chip at every start, before the driver has put the fans in a safe state. ESPHome scans by default, so the component warns if you forget it.
 
 **With ESPHome's `fan:`, set `restore_mode: RESTORE_DEFAULT_ON` or `ALWAYS_ON`.** By default ESPHome switches a `fan:` off at every start, and the driver passes that on.
@@ -72,12 +74,14 @@ A fan draws the most current when it starts from standstill. So that not all of 
 - **At its turn** a fan gets the speed you want at that moment. One with a target speed first gets full speed, until it has been measured turning.
 - **Channels that are not in use** wait as well. After power-on they come last, and then run at full speed.
 - **Nobody else waits:** a fan that turns already follows at once, and so does a stopped fan if no other has just started.
+- **A stopped fan that you want at 0 %** stays off, also when the driver starts.
 - **If the updates stop,** the chip's watchdog starts the fans that are still waiting, together. That is why nothing is staggered with `watchdog: false` or after `set_watchdog(false)`.
 
 What it cannot do:
 
 - **The chip's own starts are not staggered:** a power-on speed that a resistor sets, and the watchdog. The watchdog also runs after power-on, so the first update has to come within 4 s, or the chip starts all fans together.
 - **Several chips** do not wait for each other.
+- **Inverted outputs** that other firmware left behind mislead it once: a turning fan can then count as stopped, and is stopped until its turn.
 - **Fans that turn slowly and all go to full speed** are not staggered. `ramp_time` helps there.
 - **The ALERT pin** can go low while a fan waits, with `fan_alerts: true`. The stall flag of the driver leaves waiting fans out.
 
@@ -181,7 +185,7 @@ class EMC230xComponent : public PollingComponent, public i2c::I2CDevice {
  public:
   UpdateResult run_update();                        // the only call that accesses the chip
 
-  void set_duty(uint8_t channel, uint8_t duty);     // 0-255, sent with the next update
+  void set_duty(uint8_t channel, uint8_t duty);     // 0-255, sent with the next update, or at a stopped fan's turn
   void set_target_rpm(uint8_t channel, float rpm);  // the chip holds this speed, from the next update
   bool is_rpm_controlled(uint8_t channel) const;    // the chip is holding a target on this channel
   RpmReading get_rpm(uint8_t channel) const;
@@ -202,7 +206,7 @@ Call `run_update()` about once a second, and only when your code has really deci
 | Result | What happened | The fans |
 |---|---|---|
 | `OK` | Readings are fresh, all speeds were written. | at your speeds; stopped ones may still wait for their turn |
-| `STARTED` | The start sequence worked. No readings yet. Expect this once after every start and after every failure. | at full speed until the next `OK`; stopped ones wait for [their turn](#staggered-start) |
+| `STARTED` | The start sequence worked. No readings yet. Expect this once after every start and after every failure. | At full speed until the next `OK`. With [staggering](#staggered-start), stopped ones wait for their turn, or stay off if you want 0 %. |
 | `FAILED` | A transfer failed, or the chip had lost its settings. | As they were. If the chip reset, at its power-on speed, which a resistor on the board sets and which can be 0. The next call that reaches the chip brings full speed, to stopped fans one after the other. |
 | `WAITING` | No access. The chip is being left alone so that its watchdog can expire. | at full speed after 4 s |
 | `PAUSED` | No access, because of `set_paused(true)`. | at full speed after 4 s |
@@ -222,7 +226,7 @@ If `set_tach_edges()` puts a target below the lowest one, its channel changes to
 
 ## What the driver does
 
-- **Start sequence,** at the first update and after every failure: watchdog on; outputs not inverted; then, for each of the five channels in turn, ramp off, speed control off and full speed, unless the fan is stopped and has to wait for its turn; the other settings; then everything is read back. The chip keeps its registers while the ESP32 restarts, which is why the order matters.
+- **Start sequence,** at the first update and after every failure: watchdog on; outputs not inverted; then, for each of the five channels in turn, ramp off, speed control off and full speed, unless the fan is stopped and has to wait for its turn or is to stay off; the other settings; then everything is read back. The chip keeps its registers while the ESP32 restarts, which is why the order matters.
 - **Every update** first checks that the chip still has its settings, then reads speeds and stall flags, and writes your speeds last, percentages changed or not, targets when they change. The first failed transfer ends the update.
 - **A chip that does not answer:** after 3 s without a good update it is tried only every 5 s, because more frequent attempts could keep its watchdog from expiring.
 

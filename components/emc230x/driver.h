@@ -22,8 +22,8 @@ class RegisterBus {
 
 enum class UpdateResult : uint8_t {
   OK,       // every reading is fresh and every speed was written
-  STARTED,  // the start sequence succeeded: all fans at full speed or waiting for their turn to start, no readings yet;
-            // the caller's speeds follow with the next update
+  STARTED,  // the start sequence succeeded: all fans at full speed, except stopped ones that wait for their turn or are
+            // to stay off; no readings yet; the caller's speeds follow with the next update
   FAILED,   // a transfer failed, or the chip had lost its settings
   WAITING,  // no access made: the chip is being left alone between retries
   PAUSED,   // no access made: set_paused(true)
@@ -68,8 +68,8 @@ class Driver {
   /// The only call that accesses the chip.
   UpdateResult run_update(uint32_t now_ms);
 
-  // Sent with the next update. False means refused, with nothing changed: a channel that is not in use, or an edge
-  // count other than 3, 5, 7 and 9.
+  // Sent with the next update, a speed for a stopped fan at its turn. False means refused, with nothing changed: a
+  // channel that is not in use, or an edge count other than 3, 5, 7 and 9.
   bool set_duty(uint8_t channel, uint8_t duty);
   bool set_tach_edges(uint8_t edges);
   void set_watchdog(bool enabled);

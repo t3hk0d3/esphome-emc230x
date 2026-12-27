@@ -40,10 +40,10 @@ class EMC230xComponent final : public PollingComponent, public i2c::I2CDevice {
   explicit EMC230xComponent(const Settings &settings)
       : settings_(settings), bus_adapter_(this), driver_(bus_adapter_, settings) {}
 
-  /// Runs one update: checks the chip, reads speeds and stall flags, writes every duty. The first failure ends it.
+  /// Runs one update: checks the chip, reads speeds and stall flags, writes the speeds. The first failure ends it.
   UpdateResult run_update();
 
-  /// 0-255, sent with the next update. 255 until something sets it.
+  /// 0-255, sent with the next update, or when it is a stopped fan's turn to start. 255 until something sets it.
   void set_duty(uint8_t channel, uint8_t duty);
 
   /// Has the chip hold a speed instead; the last call of the two wins. Sent with the next update. The fan runs at full
