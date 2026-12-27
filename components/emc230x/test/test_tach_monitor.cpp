@@ -173,18 +173,18 @@ TEST(TachMonitor_is_held, never_held__is_false) {
   EXPECT_FALSE(bench.monitor.is_held());
 }
 
-TEST(TachMonitor_is_held, less_than_5_minutes_after_the_start__is_true) {
+TEST(TachMonitor_is_held, less_than_30_s_after_the_start__is_true) {
   MonitorBench bench;
   bench.monitor.start_hold(1000);
   EXPECT_TRUE(bench.monitor.is_held());
-  bench.add_good(300999);
+  bench.add_good(30999);
   EXPECT_TRUE(bench.monitor.is_held());
 }
 
-TEST(TachMonitor_is_held, minutes_5_after_the_start__is_false) {
+TEST(TachMonitor_is_held, full_30_s_after_the_start__is_false) {
   MonitorBench bench;
   bench.monitor.start_hold(1000);
-  bench.add_good(301000);
+  bench.add_good(31000);
   EXPECT_FALSE(bench.monitor.is_held());
 }
 
@@ -204,8 +204,8 @@ TEST(TachMonitor_is_held, clock_wraps_during_a_hold__ends_after_the_same_time) {
   const uint32_t start = UINT32_MAX - 2000;
   MonitorBench bench;
   bench.monitor.start_hold(start);
-  bench.add_good(start + 299999);
+  bench.add_good(start + 29999);
   EXPECT_TRUE(bench.monitor.is_held());
-  bench.add_good(start + 300000);
+  bench.add_good(start + 30000);
   EXPECT_FALSE(bench.monitor.is_held());
 }

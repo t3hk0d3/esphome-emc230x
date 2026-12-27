@@ -81,7 +81,7 @@ class Driver {
   /// The chip is holding a target on this channel, as of the last update, if that returned OK.
   bool is_rpm_controlled(uint8_t channel) const;
   /// The channels taken back from the chip since the last call, because their tach signal was lost. Bit n-1 is channel
-  /// n. They stay at full speed for 5 minutes, whatever targets are set.
+  /// n. They stay at full speed for 30 s, whatever targets are set.
   uint8_t take_lost_tach_signals();
 
   /// While paused, run_update() makes no access.

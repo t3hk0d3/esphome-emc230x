@@ -66,7 +66,7 @@ void EMC230xComponent::log_result_(UpdateResult result, bool was_lost) {
   for (uint8_t channel = 1; channel <= MAX_CHANNELS; channel++) {
     if (lost_tach_signals & (1 << (channel - 1))) {
       ESP_LOGW(TAG,
-               "Channel %u: tach signal lost while the chip held a target. Full speed for 5 minutes, then another try. "
+               "Channel %u: tach signal lost while the chip held a target. Full speed for 30 s, then another try. "
                "Check the tach wire. If the fan had stopped, raise min_drive",
                channel);
     }

@@ -13,7 +13,7 @@ constexpr uint8_t FROZEN_READINGS = 10;
 
 constexpr uint32_t GIVE_UP_AFTER_MS = 5000;
 constexpr uint32_t EPISODE_ENDS_AFTER_MS = 30000;
-constexpr uint32_t HOLD_MS = 5 * 60 * 1000;
+constexpr uint32_t HOLD_MS = 30000;
 
 /// Bad readings less than 30 s apart belong to one episode, so that a fan that stalls and restarts over and over is
 /// given up as well. All times are unsigned differences, which survive the wrap of the clock.
@@ -30,7 +30,7 @@ class TachMonitor {
   /// The last reading was bad, 5 s or more after the first bad one of its episode.
   bool has_failed() const { return this->failed_; }
 
-  /// For the next 5 minutes, is_held() is true.
+  /// For the next 30 s, is_held() is true.
   void start_hold(uint32_t now_ms);
   /// As of the last reading.
   bool is_held() const { return this->held_; }

@@ -47,7 +47,7 @@ class EMC230xComponent final : public PollingComponent, public i2c::I2CDevice {
   void set_duty(uint8_t channel, uint8_t duty);
 
   /// Has the chip hold a speed instead; the last call of the two wins. Sent with the next update. The fan runs at full
-  /// speed until it has been measured turning, and for 5 minutes after its tach signal was lost.
+  /// speed until it has been measured turning, and for 30 s after its tach signal was lost.
   /// A speed that is too low to measure is refused, and changes nothing. One that is not a number, or above 16000,
   /// gives full speed.
   void set_target_rpm(uint8_t channel, float rpm);

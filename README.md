@@ -80,7 +80,7 @@ number:
 
 - **Until there is a target,** the fan runs at full speed. After a start that is until something sets the number, unless it has `initial_value` or `restore_value`.
 - **The chip takes over only a fan that has just been measured turning.** A fan that stands still or turns too slowly to be measured therefore runs at full speed for an update or two first.
-- **Without a valid tach signal** the driver takes the fan back to full speed. With one update per second that takes about 6 s, or 15 s if the reading freezes. A fan that stalls and restarts again and again is taken back too. It stays at full speed for 5 minutes, whatever targets are set, and then the chip gets another try. A percentage works at any time.
+- **Without a valid tach signal** the driver takes the fan back to full speed. With one update per second that takes about 6 s, or 15 s if the reading freezes. A fan that stalls and restarts again and again is taken back too. It stays at full speed for 30 s, whatever targets are set, and then the chip gets another try if the fan is measured turning. So a fan whose signal keeps failing speeds up and slows down again and again. A percentage works at any time.
 - **If the updates stop,** the chip's watchdog ends the speed control and sets full speed, as for percentages.
 - **Percentages and targets** can be mixed on one chip. On one channel the last one set wins, so do not give a channel both an `output` and a `number`.
 

@@ -1044,11 +1044,11 @@ TEST(Driver_run_update, fan_stalls_and_restarts_again_and_again__is_taken_back) 
   EXPECT_EQ(bench.driver.take_lost_tach_signals(), 0b00010);
 }
 
-TEST(Driver_run_update, taken_back_and_fan_turns_again__waits_5_minutes_whatever_targets_are_set) {
+TEST(Driver_run_update, taken_back_and_fan_turns_again__waits_30_s_whatever_targets_are_set) {
   TakenBackBench bench;
   bench.counts[1] = 1500;
   float target = 1000.0f;
-  while (bench.now < bench.taken_back_at + 299000) {
+  while (bench.now < bench.taken_back_at + 29000) {
     target = target == 1000.0f ? 2000.0f : 1000.0f;
     bench.driver.set_target_rpm(2, target);
     ASSERT_EQ(bench.update(), UpdateResult::OK);
@@ -1060,10 +1060,10 @@ TEST(Driver_run_update, taken_back_and_fan_turns_again__waits_5_minutes_whatever
   EXPECT_EQ(bench.chip.applied_targets[1], 1311);
 }
 
-TEST(Driver_run_update, handed_over_again_after_5_minutes__starts_with_a_new_episode) {
+TEST(Driver_run_update, handed_over_again_after_30_s__starts_with_a_new_episode) {
   TakenBackBench bench;
   bench.counts[1] = 1500;
-  bench.update(300000);
+  bench.update(30000);
   ASSERT_TRUE(bench.driver.is_rpm_controlled(2));
   bench.counts[1] = 8191;
   bench.update();
@@ -1092,7 +1092,7 @@ TEST(Driver_run_update, taken_back_and_a_new_percentage__gets_it_with_the_usual_
   EXPECT_EQ(writes_to_channel(bench.chip, 2), (Writes{{0x40, 77}, {0x47, 32}, {0x43, 0x68}}));
 }
 
-TEST(Driver_run_update, taken_back_then_percentage_then_target__still_waits_for_the_5_minutes) {
+TEST(Driver_run_update, taken_back_then_percentage_then_target__still_waits_for_the_30_s) {
   TakenBackBench bench;
   bench.counts[1] = 1500;
   bench.driver.set_duty(2, 77);
@@ -1103,7 +1103,7 @@ TEST(Driver_run_update, taken_back_then_percentage_then_target__still_waits_for_
   EXPECT_EQ(bench.chip.effective_duty(2), 255);
 }
 
-TEST(Driver_run_update, taken_back_then_an_update_fails__still_waits_for_the_5_minutes) {
+TEST(Driver_run_update, taken_back_then_an_update_fails__still_waits_for_the_30_s) {
   TakenBackBench bench;
   bench.counts[1] = 1500;
   bench.chip.fail_transfer(0);
