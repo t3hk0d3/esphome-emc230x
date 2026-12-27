@@ -41,7 +41,7 @@ class FakeChip : public RegisterBus {
       return false;
     for (size_t i = 0; i < length; i++) {
       const uint8_t current = address + i;
-      data[i] = this->registers[current];
+      data[i] = is_speed(current) ? this->present_speed_(current) : this->registers[current];
       if (current >= 0x24 && current <= 0x27)
         this->registers[current] = 0x00;  // cleared by reading
     }
@@ -50,27 +50,10 @@ class FakeChip : public RegisterBus {
 
   bool write(uint8_t address, uint8_t value) override {
     EXPECT_NE(address, 0xEF) << "the software lock must never be written";
-    if (!this->transfer_(Access::Kind::WRITE, address, value))
-      return false;
-    if (address == this->not_stored)
-      return true;
-    if (is_speed(address)) {
-      const bool rpm_mode = this->registers[address + 2] & 0x80;
-      const bool ramp = this->registers[address + 3] & 0x40;
-      if (rpm_mode || (ramp && this->ramp_is_stuck))
-        return true;
-    }
-    if (is_speed(address))
-      this->watchdog_speed_[(address >> 4) - 3] = false;
-    if (address >= 0x30 && address < 0x80) {
-      const uint8_t index = (address >> 4) - 3;
-      if ((address & 0x0F) == 0x02 && (value & 0x80))
-        this->watchdog_speed_[index] = false;
-      if ((address & 0x0F) == 0x0D)
-        this->applied_targets[index] = value << 5 | this->registers[address - 1] >> 3;
-    }
-    this->registers[address] = value;
-    return true;
+    const bool ok = this->transfer_(Access::Kind::WRITE, address, value);
+    if (ok || this->failed_writes_arrive)
+      this->store_(address, value);
+    return ok;
   }
 
   static bool is_speed(uint8_t address) { return address >= 0x30 && address <= 0x70 && (address & 0x0F) == 0; }
@@ -122,9 +105,38 @@ class FakeChip : public RegisterBus {
   std::vector<Access> accesses;               // failed ones included
   bool silent{false};                         // every transfer fails
   bool ramp_is_stuck{false};                  // with the ramp on, the speed never changes
+  bool failed_writes_arrive{false};           // a failed write is stored all the same
   int not_stored{-1};                         // writes to this address are acknowledged and lost
 
  protected:
+  void store_(uint8_t address, uint8_t value) {
+    if (address == this->not_stored)
+      return;
+    if (is_speed(address)) {
+      const bool rpm_mode = this->registers[address + 2] & 0x80;
+      const bool ramp = this->registers[address + 3] & 0x40;
+      if (rpm_mode || (ramp && this->ramp_is_stuck))
+        return;
+    }
+    if (is_speed(address))
+      this->watchdog_speed_[(address >> 4) - 3] = false;
+    if (address >= 0x30 && address < 0x80) {
+      const uint8_t index = (address >> 4) - 3;
+      if ((address & 0x0F) == 0x02 && (value & 0x80))
+        this->watchdog_speed_[index] = false;
+      if ((address & 0x0F) == 0x0D)
+        this->applied_targets[index] = value << 5 | this->registers[address - 1] >> 3;
+    }
+    this->registers[address] = value;
+  }
+
+  /// The speed register always gives the present speed, not what was last written (6.12).
+  uint8_t present_speed_(uint8_t address) const {
+    const uint8_t channel = (address >> 4) - 2;
+    return this->watchdog_speed_[channel - 1] || this->is_in_rpm_mode(channel) ? this->effective_duty(channel)
+                                                                               : this->registers[address];
+  }
+
   bool transfer_(Access::Kind kind, uint8_t address, uint8_t value) {
     this->accesses.push_back({kind, address, value});
     return this->transfers_++ != this->fail_at_ && !this->silent;

@@ -22,8 +22,8 @@ class RegisterBus {
 
 enum class UpdateResult : uint8_t {
   OK,       // every reading is fresh and every speed was written
-  STARTED,  // the start sequence succeeded: all fans at full speed, no readings yet; the caller's speeds follow with
-            // the next update
+  STARTED,  // the start sequence succeeded: all fans at full speed or waiting for their turn to start, no readings yet;
+            // the caller's speeds follow with the next update
   FAILED,   // a transfer failed, or the chip had lost its settings
   WAITING,  // no access made: the chip is being left alone between retries
   PAUSED,   // no access made: set_paused(true)
@@ -42,7 +42,8 @@ struct Settings {
   PwmFrequency pwm_frequency{PwmFrequency::HZ_26000};
   uint8_t tach_edges{5};
   uint8_t tach_multiplier{1};
-  uint16_t ramp_time_ms{0};  // 0 is off
+  uint16_t ramp_time_ms{0};        // 0 is off
+  uint16_t stagger_time_ms{1000};  // between the starts of two stopped fans; 0 is off, and so is watchdog = false
   bool noise_filter{true};
   bool fan_alerts{false};
   uint8_t min_drive{51};  // the lowest speed the chip may use to hold a target, 0 to 255
@@ -111,6 +112,11 @@ class Driver {
     // What the chip has
     uint16_t held_count{0};        // the target it is holding; 0 with RPM mode off
     bool has_rpm_settings{false};  // the ramp is off, because of a handover
+    bool stopped{false};           // driven at 0
+
+    // Stopped, but not to stay so. Nothing is written to its speed until its turn.
+    bool waiting{false};
+    uint32_t waiting_since_ms{0};
 
     RpmReading rpm;
     TachMonitor tach;
@@ -122,11 +128,19 @@ class Driver {
   uint8_t configuration_1_(bool rpm_mode) const;
   uint8_t configuration_2_(bool ramp) const;
   uint8_t max_step_() const;
+  bool staggers_() const { return this->settings_.watchdog && this->settings_.stagger_time_ms != 0; }
+  uint8_t wanted_duty_(uint8_t channel) const;
 
-  bool start_sequence_();
+  bool start_sequence_(uint32_t now_ms);
+  bool check_full_speeds_();
   bool normal_update_(uint32_t now_ms);
   bool check_channel_(uint8_t channel, bool watchdog_expired);
   bool write_channel_(uint8_t channel, bool watchdog_expired, uint32_t now_ms);
+  bool find_stopped_(uint8_t channel, uint32_t now_ms);
+  void wait_(uint8_t channel, uint32_t now_ms);
+  uint8_t next_to_start_(uint32_t now_ms) const;
+  bool start_fan_(uint8_t channel, uint8_t duty, uint32_t now_ms);
+  bool start_next_fan_(uint32_t now_ms);
   bool hand_over_(uint8_t channel, uint16_t count);
   bool write_target_(uint8_t channel, uint16_t count);
   bool end_rpm_mode_(uint8_t channel, uint8_t duty);
@@ -144,6 +158,10 @@ class Driver {
   std::array<Channel, MAX_CHANNELS> channels_{};  // index 0 is channel 1
   uint8_t stalled_{0};                            // bit n-1 is channel n
   uint8_t lost_tach_signals_{0};                  // the same
+
+  uint8_t just_started_{0};  // the same; since the last time the stall flags were read
+  bool has_started_a_fan_{false};
+  uint32_t last_fan_start_ms_{0};
 
   uint32_t failed_transfers_{0};
   uint32_t chip_resets_{0};

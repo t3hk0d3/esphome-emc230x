@@ -18,7 +18,7 @@ UpdateResult Driver::run_update(uint32_t now_ms) {
   this->last_result_was_ok_ = false;
   this->clear_readings_();
   const bool start = this->start_is_due_;
-  this->last_attempt_failed_ = !(start ? this->start_sequence_() : this->normal_update_(now_ms));
+  this->last_attempt_failed_ = !(start ? this->start_sequence_(now_ms) : this->normal_update_(now_ms));
   this->start_is_due_ = this->last_attempt_failed_;
 
   if (this->last_attempt_failed_) {
@@ -134,7 +134,12 @@ uint8_t Driver::max_step_() const {
   return this->settings_.ramp_time_ms != 0 ? ramp_step(this->settings_.ramp_time_ms) : MAX_STEP_DEFAULT;
 }
 
-bool Driver::start_sequence_() {
+uint8_t Driver::wanted_duty_(uint8_t channel) const {
+  const Channel &state = this->channels_[channel - 1];
+  return state.wants_target ? DUTY_FULL : state.duty;  // the duty of a channel that is not in use is always full
+}
+
+bool Driver::start_sequence_(uint32_t now_ms) {
   const Settings &settings = this->settings_;
   const uint8_t configuration = this->configuration_();
   const uint8_t configuration_1 = this->configuration_1_(false);
@@ -148,18 +153,24 @@ bool Driver::start_sequence_() {
   // The chip keeps its registers while the ESP32 restarts, so the order matters. If this is interrupted anywhere, the
   // watchdog is already on. Then everything goes that could keep full speed from being full: inverted outputs, a ramp,
   // and RPM mode, in which the chip ignores speed writes. When RPM mode ends, the chip falls back to the last speed it
-  // was given (4.1), so full speed follows at once, channel by channel.
+  // was given (4.1), so full speed follows at once, channel by channel. Only a fan that stands still anyway may have to
+  // wait, so that not all of them start together.
   if (!this->write_(REG_CONFIGURATION, configuration) || !this->write_(REG_PWM_POLARITY, 0) ||
       !this->write_(REG_PWM_OUTPUT_TYPE, 0))
     return false;
   for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
-    if (!this->write_(channel_register(channel, REG_FAN_CONFIGURATION_2), this->configuration_2_(false)) ||
+    Channel &state = this->channels_[channel - 1];
+    if (!this->find_stopped_(channel, now_ms) ||
+        !this->write_(channel_register(channel, REG_FAN_CONFIGURATION_2), this->configuration_2_(false)) ||
         !this->write_(channel_register(channel, REG_FAN_CONFIGURATION_1), configuration_1) ||
-        !this->write_(channel_register(channel, REG_FAN_SETTING), DUTY_FULL))
+        (!state.stopped && !this->write_(channel_register(channel, REG_FAN_SETTING), DUTY_FULL)))
       return false;
-    this->channels_[channel - 1].held_count = 0;
-    this->channels_[channel - 1].has_rpm_settings = false;
+    state.held_count = 0;
+    state.has_rpm_settings = false;
   }
+  const uint8_t next = this->next_to_start_(now_ms);
+  if (next != 0 && !this->start_fan_(next, DUTY_FULL, now_ms))
+    return false;
 
   if (!this->write_(REG_PWM_BASE_45, base_45) || !this->write_(REG_PWM_BASE_123, base_123) ||
       !this->write_all_channels_(REG_PWM_DIVIDE, 1) ||
@@ -173,8 +184,7 @@ bool Driver::start_sequence_() {
   return this->check_(REG_CONFIGURATION, CONFIGURATION_MASK, configuration, NOT_STORED) &&
          this->check_all_channels_(REG_FAN_CONFIGURATION_1, 0xFF, configuration_1, NOT_STORED) &&
          this->check_(REG_PWM_POLARITY, CHANNELS_MASK, 0, NOT_STORED) &&
-         this->check_(REG_PWM_OUTPUT_TYPE, CHANNELS_MASK, 0, NOT_STORED) &&
-         this->check_all_channels_(REG_FAN_SETTING, 0xFF, DUTY_FULL, NOT_STORED) &&
+         this->check_(REG_PWM_OUTPUT_TYPE, CHANNELS_MASK, 0, NOT_STORED) && this->check_full_speeds_() &&
          this->check_(REG_PWM_BASE_45, 0x0F, base_45, NOT_STORED) &&
          this->check_(REG_PWM_BASE_123, 0x3F, base_123, NOT_STORED) &&
          this->check_all_channels_(REG_PWM_DIVIDE, 0xFF, 1, NOT_STORED) &&
@@ -195,7 +205,8 @@ bool Driver::normal_update_(uint32_t now_ms) {
   const bool watchdog_expired = status[0] & STATUS_WATCHDOG_EXPIRED;
   if (watchdog_expired)
     this->watchdog_expired_ = true;
-  this->stalled_ = status[1];
+  this->stalled_ = status[1] & ~this->just_started_;
+  this->just_started_ = 0;
   const uint8_t bad_signals = status[1] | status[2];
 
   for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
@@ -219,10 +230,104 @@ bool Driver::normal_update_(uint32_t now_ms) {
 
   // Last, so that a fan is only slowed down by an update in which the chip has proved that it can be read.
   for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
-    if (this->is_in_use_(channel) && !this->write_channel_(channel, watchdog_expired, now_ms))
+    Channel &state = this->channels_[channel - 1];
+    if (watchdog_expired)
+      state.stopped = false;  // the chip has started them all
+    if (state.stopped && this->wanted_duty_(channel) != 0) {
+      this->wait_(channel, now_ms);
+    } else if (this->is_in_use_(channel)) {
+      state.waiting = false;
+      if (!this->write_channel_(channel, watchdog_expired, now_ms))
+        return false;
+      state.stopped = this->staggers_() && this->wanted_duty_(channel) == 0;
+    } else if (state.waiting) {
+      // Not in use, so this is the only time that it gets a speed.
+      if (!this->start_fan_(channel, DUTY_FULL, now_ms))
+        return false;
+    }
+  }
+  return this->start_next_fan_(now_ms);
+}
+
+bool Driver::check_full_speeds_() {
+  for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
+    if (!this->channels_[channel - 1].stopped &&
+        !this->check_(channel_register(channel, REG_FAN_SETTING), 0xFF, DUTY_FULL, Failure::Kind::NOT_STORED))
       return false;
   }
   return true;
+}
+
+/// Reads whether the chip drives the channel at 0. If it is not to stay so, it waits from now on, or goes on waiting.
+bool Driver::find_stopped_(uint8_t channel, uint32_t now_ms) {
+  Channel &state = this->channels_[channel - 1];
+  state.stopped = false;
+  if (this->staggers_()) {
+    uint8_t speed;
+    if (!this->read_(channel_register(channel, REG_FAN_SETTING), &speed, 1))
+      return false;
+    state.stopped = speed == 0;
+  }
+  if (state.stopped && this->wanted_duty_(channel) != 0) {
+    this->wait_(channel, now_ms);
+  } else {
+    state.waiting = false;
+  }
+  return true;
+}
+
+void Driver::wait_(uint8_t channel, uint32_t now_ms) {
+  Channel &state = this->channels_[channel - 1];
+  if (!state.waiting) {
+    state.waiting = true;
+    state.waiting_since_ms = now_ms;
+  }
+  this->stalled_ &= ~(1 << (channel - 1));
+}
+
+/// The channel that has waited longest; at a tie one in use, then the lower number. 0 if none may start now.
+uint8_t Driver::next_to_start_(uint32_t now_ms) const {
+  // Without some tolerance, a timer that is a little early would double the time.
+  const uint32_t gap = this->settings_.stagger_time_ms * 9u / 10u;
+  if (this->has_started_a_fan_ && now_ms - this->last_fan_start_ms_ < gap)
+    return 0;
+  uint8_t next = 0;
+  uint32_t longest = 0;
+  for (const bool in_use : {true, false}) {
+    for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
+      const Channel &state = this->channels_[channel - 1];
+      if (!state.waiting || this->is_in_use_(channel) != in_use)
+        continue;
+      const uint32_t waited = now_ms - state.waiting_since_ms;
+      if (next == 0 || waited > longest) {
+        next = channel;
+        longest = waited;
+      }
+    }
+  }
+  return next;
+}
+
+bool Driver::start_fan_(uint8_t channel, uint8_t duty, uint32_t now_ms) {
+  Channel &state = this->channels_[channel - 1];
+  state.stopped = false;
+  state.waiting = false;
+  this->just_started_ |= 1 << (channel - 1);
+  // Before the write, which may have arrived even if it is reported as failed
+  this->has_started_a_fan_ = true;
+  this->last_fan_start_ms_ = now_ms;
+  return this->write_(channel_register(channel, REG_FAN_SETTING), duty);
+}
+
+bool Driver::start_next_fan_(uint32_t now_ms) {
+  const uint8_t channel = this->next_to_start_(now_ms);
+  if (channel == 0)
+    return true;
+  if (!this->start_fan_(channel, this->wanted_duty_(channel), now_ms))
+    return false;
+  // Nothing else ever looks at a channel that is not in use.
+  return this->is_in_use_(channel) ||
+         this->check_(channel_register(channel, REG_FAN_SETTING), 0xFF, DUTY_FULL, Failure::Kind::NOT_STORED);
 }
 
 bool Driver::check_channel_(uint8_t channel, bool watchdog_expired) {

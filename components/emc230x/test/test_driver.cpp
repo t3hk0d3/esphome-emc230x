@@ -23,6 +23,7 @@ Settings rack_settings() {
   settings.channels_in_use = 0b01111;
   settings.tach_edges = 3;
   settings.ramp_time_ms = 800;
+  settings.stagger_time_ms = 0;
   return settings;
 }
 
@@ -1380,4 +1381,425 @@ TEST(Driver_run_update, clock_wraps_with_a_lost_chip__tries_again_after_5_s) {
   EXPECT_EQ(bench.driver.run_update(bench.last_attempt + 100), UpdateResult::WAITING);  // before the wrap
   EXPECT_EQ(bench.driver.run_update(bench.last_attempt + 4999), UpdateResult::WAITING);
   EXPECT_EQ(bench.driver.run_update(bench.last_attempt + 5000), UpdateResult::FAILED);
+}
+
+// --- staggered start ---
+
+namespace {
+
+/// Five fans on a chip that keeps them stopped at power-on.
+struct StaggerBench : Bench {
+  static Settings settings() {
+    Settings settings;
+    settings.tach_edges = 3;
+    return settings;
+  }
+  explicit StaggerBench(const Settings &settings = StaggerBench::settings()) : Bench(settings) {}
+
+  UpdateResult update(uint32_t after_ms = 1000) {
+    this->now += after_ms;
+    return this->driver.run_update(this->now);
+  }
+  void update_times(int times) {
+    for (int i = 0; i < times; i++)
+      this->update();
+  }
+
+  std::array<int, 5> speeds() const {
+    std::array<int, 5> result;
+    for (uint8_t channel : ALL_CHANNELS)
+      result[channel - 1] = this->chip.effective_duty(channel);
+    return result;
+  }
+};
+
+using Speeds = std::array<int, 5>;
+
+/// All five fans turn at 100.
+struct AllTurningBench : StaggerBench {
+  explicit AllTurningBench(const Settings &settings = StaggerBench::settings()) : StaggerBench(settings) {
+    this->set_all(100);
+    this->update_times(6);
+    EXPECT_EQ(this->speeds(), (Speeds{100, 100, 100, 100, 100}));
+  }
+  void set_all(uint8_t duty) {
+    for (uint8_t channel : ALL_CHANNELS)
+      this->driver.set_duty(channel, duty);
+  }
+};
+
+/// The same, but stopped by the caller, long after the last start.
+struct AllStoppedBench : AllTurningBench {
+  explicit AllStoppedBench(const Settings &settings = StaggerBench::settings()) : AllTurningBench(settings) {
+    this->set_all(0);
+    this->update(3000);
+    this->update(3000);
+    EXPECT_EQ(this->speeds(), (Speeds{0, 0, 0, 0, 0}));
+  }
+};
+
+/// Runs updates until every fan turns, and checks that no two start together and that none stops again.
+void expect_staggered_starts(StaggerBench &bench, int updates) {
+  Speeds before = bench.speeds();
+  uint32_t last_start = 0;
+  bool started = false;
+  for (int i = 0; i < updates; i++) {
+    bench.update();
+    const Speeds after = bench.speeds();
+    int starts = 0;
+    for (size_t index = 0; index < after.size(); index++) {
+      starts += before[index] == 0 && after[index] != 0;
+      EXPECT_FALSE(before[index] != 0 && after[index] == 0) << "channel " << index + 1 << " at " << bench.now;
+    }
+    EXPECT_LE(starts, 1) << "at " << bench.now;
+    if (starts != 0) {
+      if (started) {
+        EXPECT_GE(bench.now - last_start, 900u);
+      }
+      last_start = bench.now;
+      started = true;
+    }
+    before = after;
+  }
+  EXPECT_EQ(std::count(before.begin(), before.end(), 0), 0) << "a fan was never started";
+}
+
+}  // namespace
+
+TEST(Driver_run_update, chip_starts_at_0__first_update_starts_only_channel_1) {
+  StaggerBench bench;
+  EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+  EXPECT_EQ(bench.speeds(), (Speeds{255, 0, 0, 0, 0}));
+}
+
+TEST(Driver_run_update, chip_starts_at_0__watchdog_is_on_before_the_first_start) {
+  StaggerBench bench;
+  bench.update();
+  const std::vector<uint8_t> writes = bench.chip.written_addresses();
+  EXPECT_EQ(writes.front(), 0x20);
+  EXPECT_EQ(bench.chip.registers[0x20], 0x60);
+  EXPECT_EQ(std::count_if(writes.begin(), writes.end(), FakeChip::is_speed), 1);
+}
+
+TEST(Driver_run_update, chip_starts_at_0__every_channel_gets_its_other_settings) {
+  Settings settings = StaggerBench::settings();
+  settings.ramp_time_ms = 800;
+  StaggerBench bench(settings);
+  bench.update();
+  for (uint8_t base = 0x30; base <= 0x70; base += 0x10) {
+    SCOPED_TRACE(int(base));
+    EXPECT_EQ(bench.chip.registers[base + 1], 0x01);
+    EXPECT_EQ(bench.chip.registers[base + 2], 0x00);
+    EXPECT_EQ(bench.chip.registers[base + 3], 0x68);
+    EXPECT_EQ(bench.chip.registers[base + 7], 32);
+    EXPECT_EQ(bench.chip.registers[base + 9], 0xF5);
+  }
+}
+
+TEST(Driver_run_update, chip_starts_at_0__every_update_starts_the_next_channel) {
+  StaggerBench bench;
+  bench.update();
+  for (const Speeds &expected : {Speeds{255, 255, 0, 0, 0}, Speeds{255, 255, 255, 0, 0}, Speeds{255, 255, 255, 255, 0},
+                                 Speeds{255, 255, 255, 255, 255}}) {
+    EXPECT_EQ(bench.update(), UpdateResult::OK);
+    EXPECT_EQ(bench.speeds(), expected);
+  }
+}
+
+TEST(Driver_run_update, chip_starts_at_0__each_fan_gets_the_callers_speed_at_its_turn) {
+  StaggerBench bench;
+  bench.update();
+  bench.driver.set_duty(1, 10);
+  bench.driver.set_duty(2, 20);
+  bench.driver.set_duty(3, 30);
+  bench.update();
+  EXPECT_EQ(bench.speeds(), (Speeds{10, 20, 0, 0, 0}));
+  bench.driver.set_duty(3, 33);
+  bench.update();
+  EXPECT_EQ(bench.speeds(), (Speeds{10, 20, 33, 0, 0}));
+}
+
+TEST(Driver_run_update, chip_starts_at_0__channels_not_in_use_come_last_and_get_full_speed) {
+  Settings settings = StaggerBench::settings();
+  settings.channels_in_use = 0b11010;
+  StaggerBench bench(settings);
+  for (uint8_t channel : {2, 4, 5})
+    bench.driver.set_duty(channel, 100);
+  std::vector<Speeds> seen;
+  for (int i = 0; i < 6; i++) {
+    EXPECT_NE(bench.update(), UpdateResult::FAILED);
+    seen.push_back(bench.speeds());
+  }
+  EXPECT_EQ(seen, (std::vector<Speeds>{{0, 255, 0, 0, 0},
+                                       {0, 100, 0, 100, 0},
+                                       {0, 100, 0, 100, 100},
+                                       {255, 100, 0, 100, 100},
+                                       {255, 100, 255, 100, 100},
+                                       {255, 100, 255, 100, 100}}));
+}
+
+TEST(Driver_run_update, start_of_an_unused_channel_not_stored__returns_failed) {
+  Settings settings = StaggerBench::settings();
+  settings.channels_in_use = 0b01111;
+  StaggerBench bench(settings);
+  bench.update_times(4);
+  bench.chip.not_stored = 0x70;
+  EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+  EXPECT_EQ(bench.driver.last_failure().address, 0x70);
+}
+
+TEST(Driver_run_update, chip_starts_above_0__all_are_at_full_speed_at_once) {
+  StaggerBench bench;
+  for (uint8_t base = 0x30; base <= 0x70; base += 0x10)
+    bench.chip.registers[base] = 1;
+  EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+  EXPECT_EQ(bench.speeds(), (Speeds{255, 255, 255, 255, 255}));
+}
+
+TEST(Driver_run_update, some_fans_turn_already__they_get_full_speed_at_once_and_one_other_starts) {
+  StaggerBench bench;
+  bench.chip.registers[0x40] = 40;
+  bench.chip.registers[0x70] = 40;
+  bench.update();
+  EXPECT_EQ(bench.speeds(), (Speeds{255, 255, 0, 0, 255}));
+}
+
+TEST(Driver_run_update, caller_wants_0_before_a_fans_turn__fan_never_starts_and_the_next_one_does) {
+  StaggerBench bench;
+  bench.driver.set_duty(1, 0);
+  bench.update();
+  EXPECT_EQ(bench.speeds(), (Speeds{0, 255, 0, 0, 0}));
+  bench.driver.set_duty(3, 0);
+  bench.update();
+  EXPECT_EQ(bench.speeds(), (Speeds{0, 255, 0, 255, 0}));
+  bench.update_times(5);
+  EXPECT_EQ(bench.speeds(), (Speeds{0, 255, 0, 255, 255}));
+}
+
+TEST(Driver_run_update, stagger_time_0_or_watchdog_off__all_are_at_full_speed_at_once) {
+  Settings no_stagger = StaggerBench::settings();
+  no_stagger.stagger_time_ms = 0;
+  Settings no_watchdog = StaggerBench::settings();
+  no_watchdog.watchdog = false;
+  for (const Settings &settings : {no_stagger, no_watchdog}) {
+    StaggerBench bench(settings);
+    bench.update();
+    EXPECT_EQ(bench.speeds(), (Speeds{255, 255, 255, 255, 255}));
+  }
+}
+
+TEST(Driver_run_update, any_transfer_of_a_staggered_start_fails__all_fans_still_start_one_after_the_other) {
+  size_t transfers = 1;
+  for (const bool failed_writes_arrive : {false, true}) {
+    for (size_t k = 0; k < transfers; k++) {
+      SCOPED_TRACE("transfer " + std::to_string(k) + (failed_writes_arrive ? ", arrives" : ""));
+      StaggerBench bench;
+      bench.chip.failed_writes_arrive = failed_writes_arrive;
+      if (k == 0) {  // the first round counts the transfers
+        bench.update_times(5);
+        transfers = bench.chip.accesses.size() + 1;
+        continue;
+      }
+      bench.chip.fail_transfer(k - 1);
+      expect_staggered_starts(bench, 10);
+      EXPECT_EQ(bench.driver.get_failed_transfers(), 1u);
+    }
+  }
+}
+
+TEST(Driver_run_update, one_stopped_fan_is_switched_on__starts_in_the_same_update) {
+  AllStoppedBench bench;
+  bench.driver.set_duty(4, 80);
+  bench.update();
+  EXPECT_EQ(bench.speeds(), (Speeds{0, 0, 0, 80, 0}));
+}
+
+TEST(Driver_run_update, several_stopped_fans_are_switched_on__start_one_after_the_other) {
+  AllStoppedBench bench;
+  bench.set_all(80);
+  expect_staggered_starts(bench, 5);
+  EXPECT_EQ(bench.speeds(), (Speeds{80, 80, 80, 80, 80}));
+}
+
+TEST(Driver_run_update, waiting_fan__gets_no_write) {
+  AllStoppedBench bench;
+  bench.set_all(80);
+  bench.chip.accesses.clear();
+  bench.update();
+  EXPECT_EQ(bench.chip.written_addresses(), (std::vector<uint8_t>{0x30}));
+}
+
+TEST(Driver_run_update, updates_every_100_ms__next_fan_starts_after_90_percent_of_the_stagger_time) {
+  AllStoppedBench bench;
+  bench.set_all(80);
+  bench.update(100);
+  for (int i = 0; i < 8; i++) {
+    bench.update(100);
+    EXPECT_EQ(bench.speeds(), (Speeds{80, 0, 0, 0, 0})) << i;
+  }
+  bench.update(99);
+  EXPECT_EQ(bench.speeds(), (Speeds{80, 0, 0, 0, 0}));
+  bench.update(1);
+  EXPECT_EQ(bench.speeds(), (Speeds{80, 80, 0, 0, 0}));
+}
+
+TEST(Driver_run_update, updates_every_3_s__one_fan_starts_with_each) {
+  AllStoppedBench bench;
+  bench.set_all(80);
+  bench.update(3000);
+  EXPECT_EQ(bench.speeds(), (Speeds{80, 0, 0, 0, 0}));
+  bench.update(3000);
+  EXPECT_EQ(bench.speeds(), (Speeds{80, 80, 0, 0, 0}));
+}
+
+TEST(Driver_run_update, one_fan_is_switched_on_and_off_all_the_time__the_others_get_their_turn) {
+  AllStoppedBench bench;
+  for (uint8_t channel : {2, 3, 4, 5})
+    bench.driver.set_duty(channel, 80);
+  for (int i = 0; i < 12; i++) {
+    bench.driver.set_duty(1, i % 2 == 0 ? 80 : 0);  // on whenever a fan may start
+    bench.update(500);
+  }
+  for (uint8_t channel : {2, 3, 4, 5})
+    EXPECT_EQ(bench.chip.effective_duty(channel), 80) << int(channel);
+}
+
+TEST(Driver_run_update, turning_fan_changes_speed_while_others_wait__is_written_at_once) {
+  AllStoppedBench bench;
+  bench.set_all(80);
+  bench.update();
+  bench.driver.set_duty(1, 200);
+  bench.update(100);
+  EXPECT_EQ(bench.speeds(), (Speeds{200, 0, 0, 0, 0}));
+  bench.driver.set_duty(1, 0);
+  bench.update(100);
+  EXPECT_EQ(bench.speeds(), (Speeds{0, 0, 0, 0, 0}));
+}
+
+TEST(Driver_run_update, watchdog_expired_while_fans_wait__nobody_waits_any_more) {
+  Settings settings = StaggerBench::settings();
+  settings.channels_in_use = 0b00111;
+  StaggerBench bench(settings);
+  bench.driver.set_duty(2, 80);
+  bench.driver.set_duty(3, 0);
+  bench.update();
+  bench.chip.expire_watchdog(true);
+  bench.chip.accesses.clear();
+  EXPECT_EQ(bench.update(5000), UpdateResult::OK);
+  EXPECT_EQ(bench.speeds(), (Speeds{255, 80, 0, 255, 255}));
+  const std::vector<uint8_t> writes = bench.chip.written_addresses();
+  for (uint8_t address : {0x60, 0x70})
+    EXPECT_EQ(std::count(writes.begin(), writes.end(), address), 1) << "must not depend on the watchdog any more";
+}
+
+TEST(Driver_run_update, chip_resets_to_0__fans_start_one_after_the_other_again) {
+  AllTurningBench bench;
+  bench.chip.reset();
+  EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+  expect_staggered_starts(bench, 6);
+}
+
+TEST(Driver_run_update, update_fails_while_fans_wait__turning_fans_get_full_speed_and_the_gap_stays) {
+  AllStoppedBench bench;
+  bench.set_all(80);
+  bench.update();
+  bench.chip.fail_transfer(0);
+  EXPECT_EQ(bench.update(100), UpdateResult::FAILED);
+  EXPECT_EQ(bench.update(100), UpdateResult::STARTED);
+  EXPECT_EQ(bench.speeds(), (Speeds{255, 0, 0, 0, 0}));
+}
+
+TEST(Driver_run_update, clock_wraps_between_two_starts__gap_stays_the_same) {
+  StaggerBench bench;
+  bench.now = UINT32_MAX - 500;
+  bench.update(0);
+  bench.update(899);
+  EXPECT_EQ(bench.speeds(), (Speeds{255, 0, 0, 0, 0}));
+  bench.update(1);
+  EXPECT_EQ(bench.speeds(), (Speeds{255, 255, 0, 0, 0}));
+}
+
+TEST(Driver_run_update, target_on_a_stopped_fan_that_still_runs_down__waits_then_full_speed_then_handover) {
+  AllStoppedBench bench;
+  bench.driver.set_duty(1, 80);
+  bench.driver.set_target_rpm(2, 1000.0f);
+  auto update = [&bench, count = uint16_t{1500}]() mutable {
+    bench.chip.set_count(2, count++);
+    EXPECT_EQ(bench.update(), UpdateResult::OK);
+  };
+  update();
+  EXPECT_EQ(bench.speeds(), (Speeds{80, 0, 0, 0, 0}));
+  EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+  update();
+  EXPECT_EQ(bench.speeds(), (Speeds{80, 255, 0, 0, 0}));
+  EXPECT_FALSE(bench.driver.is_rpm_controlled(2));
+  update();
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+}
+
+TEST(Driver_run_update, handed_over_fan_is_stopped_and_gets_a_target_again__waits_its_turn) {
+  AllTurningBench bench;
+  bench.driver.set_target_rpm(2, 1000.0f);
+  bench.chip.set_count(2, 1500);
+  bench.update();
+  ASSERT_TRUE(bench.driver.is_rpm_controlled(2));
+  bench.driver.set_duty(1, 0);
+  bench.driver.set_duty(2, 0);
+  bench.update();
+  bench.driver.set_duty(1, 80);
+  bench.driver.set_target_rpm(2, 1000.0f);
+  bench.update();
+  EXPECT_EQ(bench.speeds(), (Speeds{80, 0, 100, 100, 100}));
+}
+
+TEST(Driver_set_watchdog, switched_off_while_fans_wait__all_are_at_full_speed_at_once) {
+  StaggerBench bench;
+  bench.update();
+  bench.driver.set_watchdog(false);
+  EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+  EXPECT_EQ(bench.speeds(), (Speeds{255, 255, 255, 255, 255}));
+}
+
+TEST(Driver_set_watchdog, switched_off_while_unused_channels_wait__leaves_them_alone_afterwards) {
+  Settings settings = StaggerBench::settings();
+  settings.channels_in_use = 0b00001;
+  StaggerBench bench(settings);
+  bench.update();
+  bench.driver.set_watchdog(false);
+  bench.update();
+  bench.chip.accesses.clear();
+  bench.update();
+  EXPECT_EQ(bench.chip.written_addresses(), (std::vector<uint8_t>{0x30}));
+}
+
+TEST(Driver_is_stalled, fan_waits_or_has_just_started__is_false) {
+  AllStoppedBench bench;
+  bench.set_all(80);
+  for (uint8_t flags : {0b11111, 0b11111, 0b11110}) {  // channels 1, 2 and 3 start; 1 is measured properly by the third
+    bench.chip.registers[0x25] = flags;
+    bench.update();
+    for (uint8_t channel : ALL_CHANNELS)
+      EXPECT_FALSE(bench.driver.is_stalled(channel)) << "channel " << int(channel) << " at " << bench.now;
+  }
+}
+
+TEST(Driver_is_stalled, still_stalled_in_the_second_update_after_the_start__is_true) {
+  AllStoppedBench bench;
+  bench.driver.set_duty(1, 80);
+  bench.update();
+  bench.chip.registers[0x25] = 0b00001;
+  bench.update();
+  EXPECT_FALSE(bench.driver.is_stalled(1));
+  bench.chip.registers[0x25] = 0b00001;
+  bench.update();
+  EXPECT_TRUE(bench.driver.is_stalled(1));
+}
+
+TEST(Driver_is_stalled, first_fan_of_a_staggered_start__is_false_in_the_next_update) {
+  StaggerBench bench;
+  bench.update();
+  bench.chip.registers[0x25] = 0b11111;
+  bench.update();
+  for (uint8_t channel : ALL_CHANNELS)
+    EXPECT_FALSE(bench.driver.is_stalled(channel)) << int(channel);
 }
