@@ -3,7 +3,9 @@
 // Registers and arithmetic of the EMC2301/2/3/5. No ESPHome includes, so that it can be tested on the PC.
 // Section and table numbers refer to Microchip's data sheet DS20006532A.
 
+#include <array>
 #include <cstdint>
+#include <optional>
 
 namespace esphome::emc230x {
 
@@ -15,6 +17,7 @@ constexpr uint8_t REG_PWM_POLARITY = 0x2A;
 constexpr uint8_t REG_PWM_OUTPUT_TYPE = 0x2B;
 constexpr uint8_t REG_PWM_BASE_45 = 0x2C;
 constexpr uint8_t REG_PWM_BASE_123 = 0x2D;
+constexpr uint8_t REG_PRODUCT_ID = 0xFD;  // followed by the manufacturer ID in 0xFE
 
 // Registers of channel 1; see channel_register() for the others
 constexpr uint8_t REG_FAN_SETTING = 0x30;
@@ -33,6 +36,40 @@ constexpr uint8_t REG_TACH_READING = 0x3E;  // high byte, followed by the low by
 constexpr uint8_t channel_register(uint8_t channel, uint8_t channel_1_address) {
   return static_cast<uint8_t>(channel_1_address + (channel - 1) * 0x10);
 }
+
+constexpr uint8_t MAX_CHANNELS = 5;
+
+/// The value is the chip's product ID.
+enum class Model : uint8_t {
+  AUTO = 0x00,  // not known yet: whichever chip is on the bus
+  EMC2305 = 0x34,
+  EMC2303 = 0x35,
+  EMC2302 = 0x36,
+  EMC2301 = 0x37,
+};
+
+constexpr uint8_t MANUFACTURER_ID = 0x5D;
+
+/// All I2C addresses of the family (section 5.2)
+constexpr std::array<uint8_t, 6> POSSIBLE_ADDRESSES{0x2C, 0x2D, 0x2E, 0x2F, 0x4C, 0x4D};
+
+/// Nothing if it is not a chip of this family.
+std::optional<Model> model_from_ids(uint8_t product_id, uint8_t manufacturer_id);
+
+/// MAX_CHANNELS for AUTO, because the chip may turn out to have that many.
+uint8_t channel_count(Model model);
+
+const char *model_name(Model model);
+
+/// AUTO can have every address of the family.
+bool is_possible_address(Model model, uint8_t address);
+
+/// Bit n-1 is channel n, in every register with one bit per channel.
+uint8_t channels_mask(uint8_t channel_count);
+
+// The bits of REG_PWM_BASE_123 and REG_PWM_BASE_45 that belong to existing channels
+uint8_t pwm_base_mask_123(uint8_t channel_count);
+uint8_t pwm_base_mask_45(uint8_t channel_count);
 
 // Configuration. The chip's own SMBus time-out stays off, as after power-on.
 constexpr uint8_t CONFIGURATION_NO_BUS_TIMEOUT = 0x40;

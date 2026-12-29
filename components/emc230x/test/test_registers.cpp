@@ -1,10 +1,84 @@
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <optional>
+#include <vector>
 
 #include "registers.h"
 
 using namespace esphome::emc230x;
+
+TEST(Registers_model_from_ids, product_ids_of_the_family__give_the_model) {
+  EXPECT_EQ(model_from_ids(0x34, 0x5D), Model::EMC2305);
+  EXPECT_EQ(model_from_ids(0x35, 0x5D), Model::EMC2303);
+  EXPECT_EQ(model_from_ids(0x36, 0x5D), Model::EMC2302);
+  EXPECT_EQ(model_from_ids(0x37, 0x5D), Model::EMC2301);
+}
+TEST(Registers_model_from_ids, other_product_id__gives_none) {
+  for (uint8_t id : {0x00, 0x33, 0x38, 0xFF})
+    EXPECT_EQ(model_from_ids(id, 0x5D), std::nullopt) << int(id);
+}
+TEST(Registers_model_from_ids, other_manufacturer_id__gives_none) {
+  for (uint8_t id : {0x00, 0x5C, 0xFF})
+    EXPECT_EQ(model_from_ids(0x34, id), std::nullopt) << int(id);
+}
+
+TEST(Registers_channel_count, each_model__is_its_number_of_fans) {
+  EXPECT_EQ(channel_count(Model::EMC2301), 1);
+  EXPECT_EQ(channel_count(Model::EMC2302), 2);
+  EXPECT_EQ(channel_count(Model::EMC2303), 3);
+  EXPECT_EQ(channel_count(Model::EMC2305), 5);
+}
+TEST(Registers_channel_count, auto__is_5) { EXPECT_EQ(channel_count(Model::AUTO), 5); }
+
+TEST(Registers_model_name, each_model__is_as_in_the_yaml) {
+  EXPECT_STREQ(model_name(Model::EMC2301), "EMC2301");
+  EXPECT_STREQ(model_name(Model::EMC2302), "EMC2302");
+  EXPECT_STREQ(model_name(Model::EMC2303), "EMC2303");
+  EXPECT_STREQ(model_name(Model::EMC2305), "EMC2305");
+  EXPECT_STREQ(model_name(Model::AUTO), "auto");
+}
+
+namespace {
+
+std::vector<int> addresses_of(Model model) {
+  std::vector<int> result;
+  for (int address = 0; address < 256; address++) {
+    if (is_possible_address(model, address))
+      result.push_back(address);
+  }
+  return result;
+}
+
+}  // namespace
+
+TEST(Registers_is_possible_address, each_model__is_true_for_its_addresses_only) {
+  const std::vector<int> all{0x2C, 0x2D, 0x2E, 0x2F, 0x4C, 0x4D};
+  EXPECT_EQ(addresses_of(Model::EMC2301), (std::vector<int>{0x2F}));
+  EXPECT_EQ(addresses_of(Model::EMC2302), (std::vector<int>{0x2E, 0x2F}));
+  EXPECT_EQ(addresses_of(Model::EMC2303), all);
+  EXPECT_EQ(addresses_of(Model::EMC2305), all);
+  EXPECT_EQ(addresses_of(Model::AUTO), all);
+}
+
+TEST(Registers_channels_mask, each_count__has_the_lowest_bits) {
+  EXPECT_EQ(channels_mask(1), 0x01);
+  EXPECT_EQ(channels_mask(2), 0x03);
+  EXPECT_EQ(channels_mask(3), 0x07);
+  EXPECT_EQ(channels_mask(5), 0x1F);
+}
+
+TEST(Registers_pwm_base_mask_123, each_count__has_two_bits_per_channel_up_to_3) {
+  EXPECT_EQ(pwm_base_mask_123(1), 0x03);
+  EXPECT_EQ(pwm_base_mask_123(2), 0x0F);
+  EXPECT_EQ(pwm_base_mask_123(3), 0x3F);
+  EXPECT_EQ(pwm_base_mask_123(5), 0x3F);
+}
+TEST(Registers_pwm_base_mask_45, up_to_3_channels__is_0) {
+  for (uint8_t count : {1, 2, 3})
+    EXPECT_EQ(pwm_base_mask_45(count), 0) << int(count);
+}
+TEST(Registers_pwm_base_mask_45, 5_channels__has_two_bits_for_each) { EXPECT_EQ(pwm_base_mask_45(5), 0x0F); }
 
 TEST(Registers_config1_value, edges_3_multiplier_1__is_0x00) { EXPECT_EQ(config1_value(3, 1), 0x00); }
 TEST(Registers_config1_value, edges_5_multiplier_2__is_0x28) { EXPECT_EQ(config1_value(5, 2), 0x28); }

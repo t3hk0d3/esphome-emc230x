@@ -13,6 +13,66 @@ float rpm_times_count(uint8_t edges, uint8_t multiplier) { return 3932160.0f * m
 
 }  // namespace
 
+std::optional<Model> model_from_ids(uint8_t product_id, uint8_t manufacturer_id) {
+  const auto model = static_cast<Model>(product_id);
+  if (manufacturer_id != MANUFACTURER_ID)
+    return std::nullopt;
+  switch (model) {
+    case Model::EMC2305:
+    case Model::EMC2303:
+    case Model::EMC2302:
+    case Model::EMC2301:
+      return model;
+    default:
+      return std::nullopt;
+  }
+}
+
+uint8_t channel_count(Model model) {
+  switch (model) {
+    case Model::EMC2301:
+      return 1;
+    case Model::EMC2302:
+      return 2;
+    case Model::EMC2303:
+      return 3;
+    default:
+      return MAX_CHANNELS;
+  }
+}
+
+const char *model_name(Model model) {
+  switch (model) {
+    case Model::EMC2301:
+      return "EMC2301";
+    case Model::EMC2302:
+      return "EMC2302";
+    case Model::EMC2303:
+      return "EMC2303";
+    case Model::EMC2305:
+      return "EMC2305";
+    default:
+      return "auto";
+  }
+}
+
+bool is_possible_address(Model model, uint8_t address) {
+  switch (model) {
+    case Model::EMC2301:
+      return address == 0x2F;
+    case Model::EMC2302:
+      return address == 0x2E || address == 0x2F;
+    default:
+      return std::find(POSSIBLE_ADDRESSES.begin(), POSSIBLE_ADDRESSES.end(), address) != POSSIBLE_ADDRESSES.end();
+  }
+}
+
+uint8_t channels_mask(uint8_t channel_count) { return (1 << channel_count) - 1; }
+
+uint8_t pwm_base_mask_123(uint8_t channel_count) { return (1 << 2 * std::min<int>(channel_count, 3)) - 1; }
+
+uint8_t pwm_base_mask_45(uint8_t channel_count) { return (1 << 2 * std::max(channel_count - 3, 0)) - 1; }
+
 bool is_valid_edge_count(uint8_t edges) { return edges == 3 || edges == 5 || edges == 7 || edges == 9; }
 
 uint8_t config1_value(uint8_t edges, uint8_t multiplier) {

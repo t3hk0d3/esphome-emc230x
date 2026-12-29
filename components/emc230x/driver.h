@@ -29,8 +29,6 @@ enum class UpdateResult : uint8_t {
   PAUSED,   // no access made: set_paused(true)
 };
 
-constexpr uint8_t MAX_CHANNELS = 5;
-
 constexpr uint32_t LOST_AFTER_MS = 3000;
 /// Longer than the 4 s after which the chip's watchdog sets full speed (4.11).
 constexpr uint32_t RETRY_PAUSE_MS = 5000;
