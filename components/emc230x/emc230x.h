@@ -17,20 +17,6 @@
 
 namespace esphome::emc230x {
 
-class I2CRegisterBus final : public RegisterBus {
- public:
-  explicit I2CRegisterBus(i2c::I2CDevice *device) : device_(device) {}
-  bool read(uint8_t address, uint8_t *data, size_t length) override {
-    return this->device_->read_register(address, data, length) == i2c::ERROR_OK;
-  }
-  bool write(uint8_t address, uint8_t value) override {
-    return this->device_->write_register(address, &value, 1) == i2c::ERROR_OK;
-  }
-
- protected:
-  i2c::I2CDevice *device_;
-};
-
 /// One EMC230x chip. Channels count from 1, as in the data sheet. All calls belong on ESPHome's main loop.
 ///
 /// The chip's watchdog sets every fan to full speed 4 s after the last access, whatever kind of access that was. So
@@ -91,7 +77,23 @@ class EMC230xComponent final : public PollingComponent, public i2c::I2CDevice {
   void publish_();
 
   Settings settings_;  // as in the YAML
-  I2CRegisterBus bus_adapter_;
+  /// The driver names the device with every access, so this goes past the component's own address.
+  class BusAdapter final : public RegisterBus {
+   public:
+    explicit BusAdapter(EMC230xComponent *component) : component_(component) {}
+    bool read(uint8_t device, uint8_t address, uint8_t *data, size_t length) override {
+      return this->component_->bus_->write_readv(device, &address, 1, data, length) == i2c::ERROR_OK;
+    }
+    bool write(uint8_t device, uint8_t address, uint8_t value) override {
+      const uint8_t bytes[] = {address, value};
+      return this->component_->bus_->write_readv(device, bytes, sizeof(bytes), nullptr, 0) == i2c::ERROR_OK;
+    }
+
+   protected:
+    EMC230xComponent *component_;
+  };
+
+  BusAdapter bus_adapter_;
   Driver driver_;
   bool failing_{false};  // from the first failed update to the next OK
 

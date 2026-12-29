@@ -143,7 +143,7 @@ void EMC230xComponent::dump_config() {
                 "  Noise filter: %s\n"
                 "  Fan alerts: %s\n"
                 "  Minimum drive for targets: %.0f %%",
-                settings.channel_count, settings.channels_in_use, ONOFF(settings.watchdog),
+                channel_count(settings.model), settings.channels_in_use, ONOFF(settings.watchdog),
                 PWM_FREQUENCIES[static_cast<uint8_t>(settings.pwm_frequency)], settings.tach_edges,
                 settings.tach_multiplier,
                 rpm_from_count(MAX_TURNING_COUNT, settings.tach_edges, settings.tach_multiplier).rpm,

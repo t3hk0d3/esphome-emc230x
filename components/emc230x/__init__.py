@@ -6,6 +6,7 @@ import esphome.codegen as cg
 from esphome.components import i2c
 import esphome.config_validation as cv
 from esphome.const import (
+    CONF_ADDRESS,
     CONF_CHANNEL,
     CONF_CHANNELS,
     CONF_I2C_ID,
@@ -39,7 +40,9 @@ EMC230xComponent = emc230x_ns.class_("EMC230xComponent", cg.PollingComponent, i2
 Settings = emc230x_ns.struct("Settings")
 PwmFrequency = emc230x_ns.enum("PwmFrequency", is_class=True)
 
-CHANNEL_COUNTS = {"EMC2305": 5}
+Model = emc230x_ns.enum("Model", is_class=True)
+
+MODELS = {"EMC2305": Model.EMC2305}
 
 # In Hz, as written in the YAML; the names carry the data sheet's exact values (table 4-2).
 PWM_FREQUENCIES = {
@@ -119,7 +122,7 @@ CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(EMC230xComponent),
-            cv.Required(CONF_MODEL): cv.one_of(*CHANNEL_COUNTS, upper=True),
+            cv.Required(CONF_MODEL): cv.one_of(*MODELS, upper=True),
             cv.Optional(CONF_CHANNELS, default=[1, 2, 3, 4, 5]): validate_channels,
             cv.Optional(CONF_WATCHDOG, default=True): cv.boolean,
             cv.Optional(CONF_PWM_FREQUENCY, default="26kHz"): validate_pwm_frequency,
@@ -184,7 +187,8 @@ def final_validate_channel(config: ConfigType) -> ConfigType:
 async def to_code(config: ConfigType) -> None:
     settings = cg.StructInitializer(
         Settings,
-        ("channel_count", CHANNEL_COUNTS[config[CONF_MODEL]]),
+        ("model", MODELS[config[CONF_MODEL]]),
+        ("address", HexInt(config[CONF_ADDRESS])),
         ("channels_in_use", HexInt(sum(1 << (channel - 1) for channel in config[CONF_CHANNELS]))),
         ("watchdog", config[CONF_WATCHDOG]),
         ("pwm_frequency", PWM_FREQUENCIES[config[CONF_PWM_FREQUENCY]]),

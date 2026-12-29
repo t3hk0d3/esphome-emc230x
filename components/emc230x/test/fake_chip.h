@@ -1,6 +1,6 @@
 #pragma once
 
-// A simulated EMC2305. It has the power-on values of table 6-1 and the behaviour the driver relies on.
+// A simulated chip. It has the power-on values of table 6-1 and the behaviour the driver relies on.
 
 #include <gtest/gtest.h>
 
@@ -21,7 +21,32 @@ struct Access {
 
 class FakeChip : public RegisterBus {
  public:
-  FakeChip() { this->reset(); }
+  /// @param has_spare_registers whether the registers and bits of the fans that a smaller model lacks exist all the
+  /// same. The data sheet does not say. If not, they read as 0 and ignore writes (6.1).
+  explicit FakeChip(Model model = Model::EMC2305, bool has_spare_registers = false)
+      : model_(model), has_spare_registers_(has_spare_registers) {
+    this->reset();
+  }
+
+  uint8_t fan_count() const {
+    switch (this->model_) {
+      case Model::EMC2301:
+        return 1;
+      case Model::EMC2302:
+        return 2;
+      case Model::EMC2303:
+        return 3;
+      default:
+        return 5;
+    }
+  }
+
+  /// Belongs only to fans that the model lacks.
+  bool is_spare(uint8_t address) const {
+    if (address == 0x2C)
+      return this->fan_count() <= 3;
+    return address >= 0x30 && address < 0x80 && (address >> 4) - 2 > this->fan_count();
+  }
 
   /// Power-on reset. The access list and the test switches stay.
   void reset() {
@@ -32,11 +57,17 @@ class FakeChip : public RegisterBus {
                                              0x66, 0xF5, 0x00, 0x00, 0xF8, 0xFF, 0xFF, 0xF8};
       std::copy(power_on.begin(), power_on.end(), this->registers.begin() + base);
     }
+    for (int address = 0; address < 0x80; address++) {
+      if (!this->has_spare_registers_ && this->is_spare(address))
+        this->registers[address] = 0x00;
+    }
+    this->registers[0xFD] = static_cast<uint8_t>(this->model_);
+    this->registers[0xFE] = 0x5D;
     this->applied_targets.fill(0x1FFF);
     this->watchdog_speed_.fill(false);
   }
 
-  bool read(uint8_t address, uint8_t *data, size_t length) override {
+  bool read(uint8_t /*device*/, uint8_t address, uint8_t *data, size_t length) override {
     if (!this->transfer_(Access::Kind::READ, address, this->registers[address]))
       return false;
     if (address == 0x24)
@@ -50,7 +81,7 @@ class FakeChip : public RegisterBus {
     return true;
   }
 
-  bool write(uint8_t address, uint8_t value) override {
+  bool write(uint8_t /*device*/, uint8_t address, uint8_t value) override {
     EXPECT_NE(address, 0xEF) << "the software lock must never be written";
     const bool ok = this->transfer_(Access::Kind::WRITE, address, value);
     if (ok || this->failed_writes_arrive)
@@ -115,8 +146,13 @@ class FakeChip : public RegisterBus {
 
  protected:
   void store_(uint8_t address, uint8_t value) {
-    if (address == this->not_stored)
+    if (address == this->not_stored || address >= 0xFC)
       return;
+    if (!this->has_spare_registers_) {
+      if (this->is_spare(address))
+        return;
+      value &= this->existing_bits_(address);
+    }
     if (is_speed(address)) {
       const bool rpm_mode = this->registers[address + 2] & 0x80;
       const bool ramp = this->registers[address + 3] & 0x40;
@@ -142,6 +178,15 @@ class FakeChip : public RegisterBus {
     this->registers[address] = value;
   }
 
+  /// In the registers that several fans share
+  uint8_t existing_bits_(uint8_t address) const {
+    if (address == 0x2D)
+      return (1 << 2 * std::min<int>(this->fan_count(), 3)) - 1;
+    if (address >= 0x25 && address <= 0x2B)
+      return (1 << this->fan_count()) - 1;
+    return 0xFF;
+  }
+
   /// The speed register always gives the present speed, not what was last written (6.12).
   uint8_t present_speed_(uint8_t address) const {
     const uint8_t channel = (address >> 4) - 2;
@@ -158,6 +203,8 @@ class FakeChip : public RegisterBus {
     return this->transfers_++ != this->fail_at_ && !this->silent;
   }
 
+  Model model_;
+  bool has_spare_registers_;
   std::array<bool, 5> watchdog_speed_{};  // full speed set by the watchdog
   std::array<bool, 5> ramping_{};
   std::array<uint8_t, 5> ramp_start_{};

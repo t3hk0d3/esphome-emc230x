@@ -11,13 +11,14 @@
 
 namespace esphome::emc230x {
 
-/// Access to the chip's registers. True means that the transfer worked.
+/// Access to the registers of the devices on the bus. True means that the transfer worked.
 class RegisterBus {
  public:
   virtual ~RegisterBus() = default;
   /// Reads consecutive registers.
-  virtual bool read(uint8_t address, uint8_t *data, size_t length) = 0;
-  virtual bool write(uint8_t address, uint8_t value) = 0;
+  /// @param device the I2C address
+  virtual bool read(uint8_t device, uint8_t address, uint8_t *data, size_t length) = 0;
+  virtual bool write(uint8_t device, uint8_t address, uint8_t value) = 0;
 };
 
 enum class UpdateResult : uint8_t {
@@ -34,8 +35,9 @@ constexpr uint32_t LOST_AFTER_MS = 3000;
 constexpr uint32_t RETRY_PAUSE_MS = 5000;
 
 struct Settings {
-  uint8_t channel_count{MAX_CHANNELS};
-  uint8_t channels_in_use{CHANNELS_MASK};  // bit n-1 is channel n
+  Model model{Model::EMC2305};
+  uint8_t address{0};             // on the I2C bus
+  uint8_t channels_in_use{0x1F};  // bit n-1 is channel n
   bool watchdog{true};
   PwmFrequency pwm_frequency{PwmFrequency::HZ_26000};
   uint8_t tach_edges{5};
@@ -120,6 +122,7 @@ class Driver {
     TachMonitor tach;
   };
 
+  uint8_t channel_count_() const { return channel_count(this->settings_.model); }
   bool is_in_use_(uint8_t channel) const;
   void clear_readings_();
   uint8_t configuration_() const;

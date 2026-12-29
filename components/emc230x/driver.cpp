@@ -106,8 +106,7 @@ uint8_t Driver::take_lost_tach_signals() {
 }
 
 bool Driver::is_in_use_(uint8_t channel) const {
-  return channel >= 1 && channel <= this->settings_.channel_count &&
-         (this->settings_.channels_in_use & (1 << (channel - 1)));
+  return channel >= 1 && channel <= this->channel_count_() && (this->settings_.channels_in_use & (1 << (channel - 1)));
 }
 
 void Driver::clear_readings_() {
@@ -145,10 +144,13 @@ bool Driver::start_sequence_(uint32_t now_ms) {
   const uint8_t configuration_1 = this->configuration_1_(false);
   const uint8_t configuration_2 = this->configuration_2_(settings.ramp_time_ms != 0);
   const uint8_t max_step = this->max_step_();
-  const uint8_t alerts = settings.fan_alerts ? settings.channels_in_use : 0;
+  const uint8_t channels = channels_mask(this->channel_count_());
+  const uint8_t alerts = settings.fan_alerts ? settings.channels_in_use & channels : 0;
   const uint8_t base = static_cast<uint8_t>(settings.pwm_frequency);
-  const uint8_t base_45 = base << 2 | base;
-  const uint8_t base_123 = base << 4 | base << 2 | base;
+  const uint8_t base_45_mask = pwm_base_mask_45(this->channel_count_());
+  const uint8_t base_123_mask = pwm_base_mask_123(this->channel_count_());
+  const uint8_t base_45 = (base << 2 | base) & base_45_mask;
+  const uint8_t base_123 = (base << 4 | base << 2 | base) & base_123_mask;
 
   if (this->staggers_() && this->started_by_watchdog_ != 0) {
     uint8_t present;
@@ -172,10 +174,10 @@ bool Driver::start_sequence_(uint32_t now_ms) {
       return false;
     if (status & STATUS_WATCHDOG_EXPIRED) {
       this->watchdog_expired_ = true;
-      this->started_by_watchdog_ = CHANNELS_MASK;
+      this->started_by_watchdog_ = channels;
     }
   }
-  for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
+  for (uint8_t channel = 1; channel <= this->channel_count_(); channel++) {
     Channel &state = this->channels_[channel - 1];
     if (!this->find_stopped_(channel, now_ms) ||
         !this->write_(channel_register(channel, REG_FAN_CONFIGURATION_2), this->configuration_2_(false)) ||
@@ -191,7 +193,8 @@ bool Driver::start_sequence_(uint32_t now_ms) {
   if (next != 0 && !this->start_fan_(next, DUTY_FULL, now_ms))
     return false;
 
-  if (!this->write_(REG_PWM_BASE_45, base_45) || !this->write_(REG_PWM_BASE_123, base_123) ||
+  // Only a chip with fans 4 and 5 is sure to have the first register.
+  if ((base_45_mask != 0 && !this->write_(REG_PWM_BASE_45, base_45)) || !this->write_(REG_PWM_BASE_123, base_123) ||
       !this->write_all_channels_(REG_PWM_DIVIDE, 1) ||
       !this->write_all_channels_(REG_VALID_TACH_COUNT, VALID_TACH_COUNT) ||
       !this->write_all_channels_(REG_MAX_STEP, max_step) ||
@@ -202,15 +205,15 @@ bool Driver::start_sequence_(uint32_t now_ms) {
   constexpr auto NOT_STORED = Failure::Kind::NOT_STORED;
   return this->check_(REG_CONFIGURATION, CONFIGURATION_MASK, configuration, NOT_STORED) &&
          this->check_all_channels_(REG_FAN_CONFIGURATION_1, 0xFF, configuration_1, NOT_STORED) &&
-         this->check_(REG_PWM_POLARITY, CHANNELS_MASK, 0, NOT_STORED) &&
-         this->check_(REG_PWM_OUTPUT_TYPE, CHANNELS_MASK, 0, NOT_STORED) && this->check_full_speeds_() &&
-         this->check_(REG_PWM_BASE_45, 0x0F, base_45, NOT_STORED) &&
-         this->check_(REG_PWM_BASE_123, 0x3F, base_123, NOT_STORED) &&
+         this->check_(REG_PWM_POLARITY, channels, 0, NOT_STORED) &&
+         this->check_(REG_PWM_OUTPUT_TYPE, channels, 0, NOT_STORED) && this->check_full_speeds_() &&
+         (base_45_mask == 0 || this->check_(REG_PWM_BASE_45, base_45_mask, base_45, NOT_STORED)) &&
+         this->check_(REG_PWM_BASE_123, base_123_mask, base_123, NOT_STORED) &&
          this->check_all_channels_(REG_PWM_DIVIDE, 0xFF, 1, NOT_STORED) &&
          this->check_all_channels_(REG_VALID_TACH_COUNT, 0xFF, VALID_TACH_COUNT, NOT_STORED) &&
          this->check_all_channels_(REG_MAX_STEP, MAX_STEP_MASK, max_step, NOT_STORED) &&
          this->check_all_channels_(REG_FAN_CONFIGURATION_2, CONFIGURATION_2_MASK, configuration_2, NOT_STORED) &&
-         this->check_(REG_FAN_INTERRUPT_ENABLE, CHANNELS_MASK, alerts, NOT_STORED);
+         this->check_(REG_FAN_INTERRUPT_ENABLE, channels, alerts, NOT_STORED);
 }
 
 bool Driver::normal_update_(uint32_t now_ms) {
@@ -224,18 +227,18 @@ bool Driver::normal_update_(uint32_t now_ms) {
   const bool watchdog_expired = status[0] & STATUS_WATCHDOG_EXPIRED;
   if (watchdog_expired) {
     this->watchdog_expired_ = true;
-    this->started_by_watchdog_ = CHANNELS_MASK;
+    this->started_by_watchdog_ = channels_mask(this->channel_count_());
   }
   this->stalled_ = status[1] & ~this->just_started_;
   this->just_started_ = 0;
   const uint8_t bad_signals = status[1] | status[2];
 
-  for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
+  for (uint8_t channel = 1; channel <= this->channel_count_(); channel++) {
     if (this->is_in_use_(channel) && !this->check_channel_(channel, watchdog_expired))
       return false;
   }
 
-  for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
+  for (uint8_t channel = 1; channel <= this->channel_count_(); channel++) {
     if (!this->is_in_use_(channel))
       continue;
     uint8_t tach[2];  // the high byte first: reading it latches the low byte (6.1)
@@ -250,7 +253,7 @@ bool Driver::normal_update_(uint32_t now_ms) {
   }
 
   // Last, so that a fan is only slowed down by an update in which the chip has proved that it can be read.
-  for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
+  for (uint8_t channel = 1; channel <= this->channel_count_(); channel++) {
     Channel &state = this->channels_[channel - 1];
     const uint8_t wanted = this->wanted_duty_(channel);
     if (state.stopped && wanted != 0) {
@@ -272,7 +275,7 @@ bool Driver::normal_update_(uint32_t now_ms) {
 }
 
 bool Driver::check_full_speeds_() {
-  for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
+  for (uint8_t channel = 1; channel <= this->channel_count_(); channel++) {
     if (!this->channels_[channel - 1].stopped &&
         !this->check_(channel_register(channel, REG_FAN_SETTING), 0xFF, DUTY_FULL, Failure::Kind::NOT_STORED))
       return false;
@@ -316,7 +319,7 @@ uint8_t Driver::next_to_start_(uint32_t now_ms) const {
   uint8_t next = 0;
   uint32_t longest = 0;
   for (const bool in_use : {true, false}) {
-    for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
+    for (uint8_t channel = 1; channel <= this->channel_count_(); channel++) {
       const Channel &state = this->channels_[channel - 1];
       if (!state.waiting || this->is_in_use_(channel) != in_use)
         continue;
@@ -451,7 +454,7 @@ bool Driver::restore_ramp_(uint8_t channel) {
 }
 
 bool Driver::write_(uint8_t address, uint8_t value) {
-  if (this->bus_.write(address, value))
+  if (this->bus_.write(this->settings_.address, address, value))
     return true;
   this->last_failure_ = {Failure::Kind::TRANSFER, address, 0, 0};
   this->failed_transfers_++;
@@ -459,7 +462,7 @@ bool Driver::write_(uint8_t address, uint8_t value) {
 }
 
 bool Driver::write_all_channels_(uint8_t channel_1_address, uint8_t value) {
-  for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
+  for (uint8_t channel = 1; channel <= this->channel_count_(); channel++) {
     if (!this->write_(channel_register(channel, channel_1_address), value))
       return false;
   }
@@ -467,7 +470,7 @@ bool Driver::write_all_channels_(uint8_t channel_1_address, uint8_t value) {
 }
 
 bool Driver::read_(uint8_t address, uint8_t *data, size_t length) {
-  if (this->bus_.read(address, data, length))
+  if (this->bus_.read(this->settings_.address, address, data, length))
     return true;
   this->last_failure_ = {Failure::Kind::TRANSFER, address, 0, 0};
   this->failed_transfers_++;
@@ -487,7 +490,7 @@ bool Driver::check_(uint8_t address, uint8_t mask, uint8_t expected, Failure::Ki
 }
 
 bool Driver::check_all_channels_(uint8_t channel_1_address, uint8_t mask, uint8_t expected, Failure::Kind mismatch) {
-  for (uint8_t channel = 1; channel <= this->settings_.channel_count; channel++) {
+  for (uint8_t channel = 1; channel <= this->channel_count_(); channel++) {
     if (!this->check_(channel_register(channel, channel_1_address), mask, expected, mismatch))
       return false;
   }

@@ -216,8 +216,8 @@ TEST(Driver_run_update, full_speed_not_stored__returns_failed) {
 TEST(Driver_run_update, unused_bits_read_as_1__are_ignored) {
   class NoisyChip : public FakeChip {
    public:
-    bool read(uint8_t address, uint8_t *data, size_t length) override {
-      const bool ok = FakeChip::read(address, data, length);
+    bool read(uint8_t device, uint8_t address, uint8_t *data, size_t length) override {
+      const bool ok = FakeChip::read(device, address, data, length);
       if (address == 0x20)
         data[0] |= 0x1C;
       return ok;
@@ -1931,4 +1931,220 @@ TEST(Driver_is_stalled, first_fan_of_a_staggered_start__is_false_in_the_next_upd
   bench.update();
   for (uint8_t channel : ALL_CHANNELS)
     EXPECT_FALSE(bench.driver.is_stalled(channel)) << int(channel);
+}
+
+// --- every model ---
+
+namespace {
+
+constexpr Model ALL_MODELS[] = {Model::EMC2301, Model::EMC2302, Model::EMC2303, Model::EMC2305};
+
+/// A chip whose fans all turn at a power-on speed of 30 %. All of them are in use.
+struct ModelBench {
+  ModelBench(Model model, bool has_spare_registers, Settings settings = {})
+      : chip(model, has_spare_registers), driver(chip, for_chip(settings, model, chip.fan_count())) {
+    for (uint8_t channel = 1; channel <= this->chip.fan_count(); channel++) {
+      this->chip.registers[0x20 + channel * 0x10] = 77;
+      this->chip.set_count(channel, 2000);
+    }
+  }
+
+  static Settings for_chip(Settings settings, Model model, uint8_t fan_count) {
+    settings.model = model;
+    settings.channels_in_use &= (1 << fan_count) - 1;
+    return settings;
+  }
+
+  UpdateResult update() {
+    this->now += 1000;
+    return this->driver.run_update(this->now);
+  }
+
+  std::vector<int> speeds() const {
+    std::vector<int> result;
+    for (uint8_t channel = 1; channel <= this->chip.fan_count(); channel++)
+      result.push_back(this->chip.effective_duty(channel));
+    return result;
+  }
+  std::vector<int> all(int speed) const { return std::vector<int>(this->chip.fan_count(), speed); }
+
+  FakeChip chip;
+  Driver driver;
+  uint32_t now{0};
+};
+
+/// Every model, with and without the registers of the fans it lacks
+template<typename Check>
+void for_every_chip(Check check) {
+  for (Model model : ALL_MODELS) {
+    for (bool has_spare_registers : {false, true}) {
+      SCOPED_TRACE(std::string(model_name(model)) + (has_spare_registers ? " with spare registers" : ""));
+      check(model, has_spare_registers);
+    }
+  }
+}
+
+}  // namespace
+
+TEST(Driver_run_update, any_model__first_update_returns_started_with_every_fan_at_full_speed) {
+  for_every_chip([](Model model, bool spare) {
+    ModelBench bench(model, spare);
+    EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+    EXPECT_EQ(bench.speeds(), bench.all(255));
+  });
+}
+
+TEST(Driver_run_update, any_model__no_register_of_missing_fans_is_accessed) {
+  for_every_chip([](Model model, bool spare) {
+    ModelBench bench(model, spare);
+    bench.driver.set_target_rpm(1, 1000.0f);
+    for (int i = 0; i < 5; i++)
+      bench.update();
+    bench.chip.expire_watchdog(true);
+    for (int i = 0; i < 5; i++)
+      bench.update();
+    for (const Access &access : bench.chip.accesses)
+      EXPECT_FALSE(bench.chip.is_spare(access.address)) << std::hex << int(access.address);
+  });
+}
+
+TEST(Driver_run_update, any_model__second_update_writes_the_percentages) {
+  for_every_chip([](Model model, bool spare) {
+    ModelBench bench(model, spare);
+    for (uint8_t channel = 1; channel <= bench.chip.fan_count(); channel++)
+      EXPECT_TRUE(bench.driver.set_duty(channel, 100));
+    bench.update();
+    EXPECT_EQ(bench.update(), UpdateResult::OK);
+    EXPECT_EQ(bench.speeds(), bench.all(100));
+  });
+}
+
+TEST(Driver_run_update, any_model_at_any_pwm_frequency__is_set_for_every_fan) {
+  for_every_chip([](Model model, bool spare) {
+    for (uint8_t base : {0, 1, 2, 3}) {
+      SCOPED_TRACE(int(base));
+      Settings settings;
+      settings.pwm_frequency = static_cast<PwmFrequency>(base);
+      ModelBench bench(model, spare, settings);
+      EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+      for (uint8_t channel = 1; channel <= bench.chip.fan_count(); channel++) {
+        const uint8_t bits = channel <= 3 ? bench.chip.registers[0x2D] >> 2 * (channel - 1)
+                                          : bench.chip.registers[0x2C] >> 2 * (channel - 4);
+        EXPECT_EQ(bits & 0x03, base) << "channel " << int(channel);
+      }
+    }
+  });
+}
+
+TEST(Driver_run_update, any_model_with_stopped_fans__starts_one_per_update) {
+  for_every_chip([](Model model, bool spare) {
+    ModelBench bench(model, spare);
+    bench.chip.reset();
+    for (int started = 1; started <= bench.chip.fan_count(); started++) {
+      bench.update();
+      const std::vector<int> speeds = bench.speeds();
+      EXPECT_EQ(std::count(speeds.begin(), speeds.end(), 255), started);
+      EXPECT_EQ(std::count(speeds.begin(), speeds.end(), 0), bench.chip.fan_count() - started);
+    }
+    EXPECT_EQ(bench.update(), UpdateResult::OK);
+  });
+}
+
+TEST(Driver_run_update, any_model_with_a_target__is_handed_over) {
+  for_every_chip([](Model model, bool spare) {
+    ModelBench bench(model, spare);
+    const uint8_t last = bench.chip.fan_count();
+    EXPECT_EQ(bench.driver.set_target_rpm(last, 1000.0f), TargetResult::ACCEPTED);
+    for (int i = 0; i < 4; i++)
+      bench.update();
+    EXPECT_EQ(bench.update(), UpdateResult::OK);
+    EXPECT_TRUE(bench.driver.is_rpm_controlled(last));
+    EXPECT_TRUE(bench.chip.is_in_rpm_mode(last));
+  });
+}
+
+TEST(Driver_run_update, any_model_with_only_channel_1_in_use__the_other_fans_stay_at_full_speed) {
+  for_every_chip([](Model model, bool spare) {
+    Settings settings;
+    settings.channels_in_use = 0x01;
+    ModelBench bench(model, spare, settings);
+    bench.driver.set_duty(1, 50);
+    EXPECT_FALSE(bench.driver.set_duty(2, 50));
+    bench.update();
+    bench.update();
+    std::vector<int> expected = bench.all(255);
+    expected[0] = 50;
+    EXPECT_EQ(bench.speeds(), expected);
+  });
+}
+
+TEST(Driver_run_update, any_model_with_fan_alerts__sets_only_bits_of_existing_fans) {
+  for_every_chip([](Model model, bool spare) {
+    Settings settings;
+    settings.fan_alerts = true;
+    ModelBench bench(model, spare, settings);
+    EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+    EXPECT_EQ(bench.chip.registers[0x29], (1 << bench.chip.fan_count()) - 1);
+  });
+}
+
+TEST(Driver_run_update, any_model_whose_watchdog_expired__the_next_start_takes_no_extra_read) {
+  // The driver remembers which fans the watchdog has started. A fan that does not exist must not stay in that list.
+  for_every_chip([](Model model, bool spare) {
+    const auto accesses_of_a_later_start = [&](bool expires) {
+      ModelBench bench(model, spare);
+      bench.update();
+      if (expires)
+        bench.chip.expire_watchdog(true);
+      bench.update();
+      bench.update();
+      bench.driver.set_tach_edges(3);
+      bench.chip.accesses.clear();
+      EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+      return bench.chip.accesses.size();
+    };
+    EXPECT_EQ(accesses_of_a_later_start(true), accesses_of_a_later_start(false));
+  });
+}
+
+TEST(Driver_run_update, any_model_and_transfer_k_of_the_start_fails__the_next_good_updates_bring_full_speed) {
+  for_every_chip([](Model model, bool spare) {
+    ModelBench complete(model, spare);
+    complete.update();
+    for (size_t k = 0; k < complete.chip.accesses.size(); k++) {
+      SCOPED_TRACE(k);
+      ModelBench bench(model, spare);
+      bench.chip.fail_transfer(k);
+      EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+      EXPECT_EQ(bench.chip.accesses.size(), k + 1);
+      EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+      EXPECT_EQ(bench.speeds(), bench.all(255));
+    }
+  });
+}
+
+TEST(Driver_run_update, emc2305__first_start_writes_what_v0_2_1_wrote) {
+  Settings settings;
+  settings.channels_in_use = 0b01111;
+  settings.pwm_frequency = PwmFrequency::HZ_19531;
+  settings.tach_edges = 3;
+  settings.ramp_time_ms = 800;
+  settings.stagger_time_ms = 0;
+  settings.fan_alerts = true;
+  Bench bench(settings);
+  bench.driver.run_update(0);
+  std::vector<std::pair<int, int>> writes;
+  for (const Access &access : bench.chip.accesses) {
+    if (access.kind == Access::Kind::WRITE)
+      writes.emplace_back(access.address, access.value);
+  }
+  const std::vector<std::pair<int, int>> expected{
+      {0x20, 0x60}, {0x2A, 0x00}, {0x2B, 0x00}, {0x33, 0x28}, {0x32, 0x00}, {0x30, 0xFF}, {0x43, 0x28},
+      {0x42, 0x00}, {0x40, 0xFF}, {0x53, 0x28}, {0x52, 0x00}, {0x50, 0xFF}, {0x63, 0x28}, {0x62, 0x00},
+      {0x60, 0xFF}, {0x73, 0x28}, {0x72, 0x00}, {0x70, 0xFF}, {0x2C, 0x05}, {0x2D, 0x15}, {0x31, 0x01},
+      {0x41, 0x01}, {0x51, 0x01}, {0x61, 0x01}, {0x71, 0x01}, {0x39, 0xF5}, {0x49, 0xF5}, {0x59, 0xF5},
+      {0x69, 0xF5}, {0x79, 0xF5}, {0x37, 0x20}, {0x47, 0x20}, {0x57, 0x20}, {0x67, 0x20}, {0x77, 0x20},
+      {0x33, 0x68}, {0x43, 0x68}, {0x53, 0x68}, {0x63, 0x68}, {0x73, 0x68}, {0x29, 0x0F},
+  };
+  EXPECT_EQ(writes, expected);
 }

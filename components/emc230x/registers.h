@@ -78,8 +78,6 @@ constexpr uint8_t CONFIGURATION_MASK = 0xE3;
 
 constexpr uint8_t STATUS_WATCHDOG_EXPIRED = 0x80;
 
-constexpr uint8_t CHANNELS_MASK = 0x1F;
-
 // Fan Configuration 1. In RPM mode the chip adjusts the speed every 400 ms, its default: the usual 100 ms is shorter
 // than one measurement of a slow fan.
 constexpr uint8_t CONFIGURATION_1_RPM_MODE = 0x80;
