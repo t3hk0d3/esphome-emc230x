@@ -2,7 +2,7 @@
 
 ## Layers
 
-- `registers` and `driver` include no ESPHome header, so they build and run on the PC. `emc230x.h/.cpp` and the platforms connect them to ESPHome.
+- The core includes no ESPHome header, so it builds and runs on the PC: `registers`, `tach_monitor`, `search`, `fan_level` and `driver`. `emc230x.h/.cpp` and the platforms connect it to ESPHome.
 - No register number outside `registers.h`.
 - The chip is accessed only inside `run_update()`. Setters, `setup()`, `dump_config()` and the platforms never touch the bus.
 - Register 0xEF (software lock) is never written.
@@ -17,7 +17,7 @@
 
 - A failed transfer is a return value, and it is never ignored. No exceptions.
 - An invalid argument returns false and changes nothing. The exception is a missing or too high speed: it gives full speed.
-- The core (`registers`, `driver`) does not log. The component does, once per event and not once per update.
+- The core does not log. The component does, once per event and not once per update.
 
 ## Python
 

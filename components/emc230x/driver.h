@@ -55,6 +55,8 @@ struct Failure {
     TRANSFER,       // the chip did not answer
     SETTINGS_LOST,  // a setting that had been in the chip has changed
     NOT_STORED,     // the chip did not keep what this update wrote
+    WRONG_MODEL,    // another chip of the family; expected and actual are product IDs
+    OTHER_DEVICE,   // not a chip of the family
   } kind{Kind::NONE};
   uint8_t address{0};
   uint8_t expected{0};
@@ -132,6 +134,7 @@ class Driver {
   bool staggers_() const { return this->settings_.watchdog && this->settings_.stagger_time_ms != 0; }
   uint8_t wanted_duty_(uint8_t channel) const;
 
+  bool check_ids_();
   bool start_sequence_(uint32_t now_ms);
   bool check_full_speeds_();
   bool normal_update_(uint32_t now_ms);

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "driver.h"
+#include "fake_bus.h"
 #include "fake_chip.h"
 
 using namespace esphome::emc230x;
@@ -2147,4 +2148,185 @@ TEST(Driver_run_update, emc2305__first_start_writes_what_v0_2_1_wrote) {
       {0x33, 0x68}, {0x43, 0x68}, {0x53, 0x68}, {0x63, 0x68}, {0x73, 0x68}, {0x29, 0x0F},
   };
   EXPECT_EQ(writes, expected);
+}
+
+// --- run_update: ID check ---
+
+namespace {
+
+constexpr uint8_t ADDRESS = 0x2F;  // the only one that every model can have
+
+/// A driver that expects a model at ADDRESS, on a bus where the test decides what is there.
+struct BusBench {
+  explicit BusBench(Model expected, Settings settings = {}) : driver(bus, at_address(settings, expected)) {}
+
+  static Settings at_address(Settings settings, Model model) {
+    settings.model = model;
+    settings.address = model == Model::AUTO ? 0 : ADDRESS;
+    settings.channels_in_use &= (1 << channel_count(model)) - 1;
+    return settings;
+  }
+
+  UpdateResult update() {
+    this->now += 1000;
+    return this->driver.run_update(this->now);
+  }
+
+  FakeBus bus;
+  Driver driver;
+  uint32_t now{0};
+};
+
+bool reads_ids(const BusAccess &it) {
+  return it.access.kind == Access::Kind::READ && it.access.address == 0xFD && it.access.value == 2;
+}
+
+std::vector<std::array<int, 3>> as_numbers(const std::vector<BusAccess> &writes) {
+  std::vector<std::array<int, 3>> result;
+  for (const BusAccess &it : writes)
+    result.push_back({it.device, it.access.address, it.access.value});
+  return result;
+}
+
+using DeviceWrites = std::vector<std::array<int, 3>>;
+
+/// Every model that is expected, with every other one that is there instead
+template<typename Check>
+void for_every_wrong_chip(Check check) {
+  for (Model expected : ALL_MODELS) {
+    for (Model actual : ALL_MODELS) {
+      if (expected == actual)
+        continue;
+      SCOPED_TRACE(std::string(model_name(expected)) + " expected, " + model_name(actual) + " found");
+      check(expected, actual);
+    }
+  }
+}
+
+}  // namespace
+
+TEST(Driver_run_update, right_chip__ids_are_read_before_anything_else_in_every_start) {
+  for (Model model : ALL_MODELS) {
+    SCOPED_TRACE(model_name(model));
+    BusBench bench(model);
+    FakeChip chip(model);
+    bench.bus.devices[ADDRESS] = &chip;
+    for (int start = 0; start < 2; start++) {
+      bench.bus.accesses.clear();
+      EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+      EXPECT_TRUE(reads_ids(bench.bus.accesses.front()));
+      bench.driver.set_tach_edges(3);  // asks for the second start
+    }
+  }
+}
+
+TEST(Driver_run_update, right_chip__normal_update_does_not_read_the_ids) {
+  BusBench bench(Model::EMC2305);
+  FakeChip chip;
+  bench.bus.devices[ADDRESS] = &chip;
+  bench.update();
+  bench.bus.accesses.clear();
+  EXPECT_EQ(bench.update(), UpdateResult::OK);
+  EXPECT_EQ(std::count_if(bench.bus.accesses.begin(), bench.bus.accesses.end(), reads_ids), 0);
+}
+
+TEST(Driver_run_update, another_model__fails_and_names_both) {
+  for_every_wrong_chip([](Model expected, Model actual) {
+    BusBench bench(expected);
+    FakeChip chip(actual);
+    bench.bus.devices[ADDRESS] = &chip;
+    EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+    EXPECT_EQ(bench.driver.last_failure().kind, Failure::Kind::WRONG_MODEL);
+    EXPECT_EQ(bench.driver.last_failure().expected, static_cast<uint8_t>(expected));
+    EXPECT_EQ(bench.driver.last_failure().actual, static_cast<uint8_t>(actual));
+  });
+}
+
+TEST(Driver_run_update, another_model__only_its_watchdog_is_switched_on) {
+  for_every_wrong_chip([](Model expected, Model actual) {
+    for (bool watchdog : {true, false}) {
+      SCOPED_TRACE(watchdog);
+      Settings settings;
+      settings.watchdog = watchdog;
+      BusBench bench(expected, settings);
+      FakeChip chip(actual);
+      bench.bus.devices[ADDRESS] = &chip;
+      bench.update();
+      EXPECT_EQ(as_numbers(bench.bus.writes()), (DeviceWrites{{ADDRESS, 0x20, 0x60}}));
+    }
+  });
+}
+
+TEST(Driver_run_update, another_model__counts_no_failed_transfer_and_no_reset) {
+  BusBench bench(Model::EMC2303);
+  FakeChip chip(Model::EMC2305);
+  bench.bus.devices[ADDRESS] = &chip;
+  for (int i = 0; i < 3; i++)
+    bench.update();
+  EXPECT_EQ(bench.driver.get_failed_transfers(), 0u);
+  EXPECT_EQ(bench.driver.get_chip_resets(), 0u);
+}
+
+TEST(Driver_run_update, another_model__is_left_alone_long_enough_for_its_watchdog) {
+  BusBench bench(Model::EMC2303);
+  FakeChip chip(Model::EMC2305);
+  bench.bus.devices[ADDRESS] = &chip;
+  uint32_t last_access = 0, longest_pause = 0;
+  for (int i = 0; i < 20; i++) {
+    bench.bus.accesses.clear();
+    bench.update();
+    if (bench.bus.accesses.empty())
+      continue;
+    longest_pause = std::max(longest_pause, bench.now - last_access);
+    last_access = bench.now;
+  }
+  EXPECT_GT(longest_pause, 4000u);
+}
+
+TEST(Driver_run_update, another_model_and_its_watchdog_cannot_be_switched_on__tries_again) {
+  BusBench bench(Model::EMC2303);
+  FakeChip chip(Model::EMC2305);
+  bench.bus.devices[ADDRESS] = &chip;
+  bench.bus.fail_transfer(1);
+  EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+  EXPECT_EQ(bench.driver.get_failed_transfers(), 1u);
+  EXPECT_EQ(chip.registers[0x20], 0x40);
+  EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+  EXPECT_EQ(chip.registers[0x20], 0x60);
+}
+
+TEST(Driver_run_update, foreign_device__fails_without_a_write) {
+  for (uint8_t value : {0x00, 0x34, 0x5D, 0xFF}) {
+    SCOPED_TRACE(int(value));
+    BusBench bench(Model::EMC2305);
+    ForeignDevice device(value);
+    bench.bus.devices[ADDRESS] = &device;
+    EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+    EXPECT_EQ(bench.driver.last_failure().kind, Failure::Kind::OTHER_DEVICE);
+    EXPECT_NE(bench.driver.last_failure().expected, bench.driver.last_failure().actual);
+    EXPECT_TRUE(bench.bus.writes().empty());
+    EXPECT_EQ(bench.driver.get_failed_transfers(), 0u);
+  }
+}
+
+TEST(Driver_run_update, ids_cannot_be_read__fails_like_every_transfer) {
+  BusBench bench(Model::EMC2305);
+  FakeChip chip;
+  bench.bus.devices[ADDRESS] = &chip;
+  bench.bus.fail_transfer(0);
+  EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+  EXPECT_EQ(bench.driver.last_failure().kind, Failure::Kind::TRANSFER);
+  EXPECT_EQ(bench.driver.last_failure().address, 0xFD);
+  EXPECT_EQ(bench.driver.get_failed_transfers(), 1u);
+  EXPECT_EQ(bench.bus.accesses.size(), 1u);
+  EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+}
+
+TEST(Driver_run_update, right_chip_comes_after_a_wrong_one__starts) {
+  BusBench bench(Model::EMC2303);
+  FakeChip wrong(Model::EMC2305), right(Model::EMC2303);
+  bench.bus.devices[ADDRESS] = &wrong;
+  bench.update();
+  bench.bus.devices[ADDRESS] = &right;
+  EXPECT_EQ(bench.update(), UpdateResult::STARTED);
 }

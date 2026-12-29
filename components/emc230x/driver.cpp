@@ -138,7 +138,33 @@ uint8_t Driver::wanted_duty_(uint8_t channel) const {
   return state.wants_target ? DUTY_FULL : state.duty;  // the duty of a channel that is not in use is always full
 }
 
+/// Whether the chip is the one it should be. With another one the driver would leave fans that it does not know of at
+/// whatever speed they have, and its traffic would keep that chip's watchdog from helping them.
+bool Driver::check_ids_() {
+  uint8_t ids[2];  // of the product and of the manufacturer
+  if (!this->read_(REG_PRODUCT_ID, ids, sizeof(ids)))
+    return false;
+  const std::optional<Model> model = model_from_ids(ids[0], ids[1]);
+  const uint8_t expected = static_cast<uint8_t>(this->settings_.model);
+  if (model == this->settings_.model)
+    return true;
+  if (!model.has_value()) {
+    // Not even a watchdog is switched on: nobody knows what a write does to it.
+    this->last_failure_ = ids[1] != MANUFACTURER_ID
+                              ? Failure{Failure::Kind::OTHER_DEVICE, REG_PRODUCT_ID + 1, MANUFACTURER_ID, ids[1]}
+                              : Failure{Failure::Kind::OTHER_DEVICE, REG_PRODUCT_ID, expected, ids[0]};
+    return false;
+  }
+  // Whatever the settings say about the watchdog: it is all that can bring these fans to full speed.
+  if (this->write_(REG_CONFIGURATION, CONFIGURATION_NO_BUS_TIMEOUT | CONFIGURATION_WATCHDOG))
+    this->last_failure_ = {Failure::Kind::WRONG_MODEL, REG_PRODUCT_ID, expected, ids[0]};
+  return false;
+}
+
 bool Driver::start_sequence_(uint32_t now_ms) {
+  if (!this->check_ids_())
+    return false;
+
   const Settings &settings = this->settings_;
   const uint8_t configuration = this->configuration_();
   const uint8_t configuration_1 = this->configuration_1_(false);
