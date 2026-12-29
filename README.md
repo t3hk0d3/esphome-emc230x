@@ -61,7 +61,7 @@ binary_sensor:
 
 `scan: false` matters: a bus scan touches the chip at every start, before the driver has put the fans in a safe state. ESPHome scans by default, so the component warns if you forget it.
 
-**With ESPHome's `fan:`, set `restore_mode: RESTORE_DEFAULT_ON` or `ALWAYS_ON`.** By default ESPHome switches a `fan:` off at every start, and the driver passes that on.
+**With ESPHome's `fan:`, set `restore_mode: NO_RESTORE`.** By default ESPHome switches a `fan:` off at every start, and the driver passes that on. `ALWAYS_ON` and `RESTORE_DEFAULT_ON` are no way out: as long as no speed has been saved, ESPHome starts the fan as on, but at speed 0, which is off as well. With `NO_RESTORE` it sends nothing at the start, so the fan runs at full speed until something sets a speed. Until then ESPHome shows it as off.
 
 Complete examples: [timer.yaml](examples/timer.yaml), [on-request.yaml](examples/on-request.yaml) and, for target speeds, [rpm.yaml](examples/rpm.yaml).
 

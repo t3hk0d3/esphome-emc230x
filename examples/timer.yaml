@@ -33,8 +33,8 @@ emc230x:
   stagger_time: 1s  # the default: fans that stand still start one after the other
 
 # For fan:, climate: or your own automations. A channel runs at full speed until something sets its output, and a fan:
-# does that at every start: by default ESPHome starts it switched off. Give it restore_mode: RESTORE_DEFAULT_ON or
-# ALWAYS_ON.
+# does that at every start: by default ESPHome starts it switched off. Give it restore_mode: NO_RESTORE. With ALWAYS_ON
+# or RESTORE_DEFAULT_ON it starts at speed 0 as long as no speed has been saved, and that is off, too.
 output:
   - platform: emc230x
     emc230x_id: fan_chip
