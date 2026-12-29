@@ -192,11 +192,17 @@ void EMC230xComponent::publish_() {
 void EMC230xComponent::dump_config() {
   static const char *const PWM_FREQUENCIES[] = {"26 kHz", "19.5 kHz", "4.9 kHz", "2.4 kHz"};
   const Settings &settings = this->settings_;
-  const bool is_known = this->driver_.get_model() != Model::AUTO;
+  ESP_LOGCONFIG(TAG, "EMC230x:");
+  if (this->driver_.get_model() == Model::AUTO) {
+    ESP_LOGCONFIG(TAG, "  Model: auto, no chip found yet");
+  } else {
+    ESP_LOGCONFIG(TAG,
+                  "  Model: %s%s\n"
+                  "  Address: 0x%02X",
+                  model_name(this->driver_.get_model()), settings.model == Model::AUTO ? " (auto)" : "",
+                  this->driver_.get_address());
+  }
   ESP_LOGCONFIG(TAG,
-                "EMC230x:\n"
-                "  Model: %s%s\n"
-                "  Address: 0x%02X%s\n"
                 "  Channels in use: 0x%02X (bit 0 is channel 1)\n"
                 "  Watchdog: %s\n"
                 "  PWM frequency: %s\n"
@@ -206,10 +212,9 @@ void EMC230xComponent::dump_config() {
                 "  Noise filter: %s\n"
                 "  Fan alerts: %s\n"
                 "  Minimum drive for targets: %.0f %%",
-                model_name(this->driver_.get_model()), settings.model == Model::AUTO && is_known ? " (auto)" : "",
-                this->driver_.get_address(), is_known ? "" : " (not found yet)", settings.channels_in_use,
-                ONOFF(settings.watchdog), PWM_FREQUENCIES[static_cast<uint8_t>(settings.pwm_frequency)],
-                settings.tach_edges, settings.tach_multiplier,
+                settings.channels_in_use, ONOFF(settings.watchdog),
+                PWM_FREQUENCIES[static_cast<uint8_t>(settings.pwm_frequency)], settings.tach_edges,
+                settings.tach_multiplier,
                 rpm_from_count(MAX_TURNING_COUNT, settings.tach_edges, settings.tach_multiplier).rpm,
                 settings.ramp_time_ms, settings.stagger_time_ms,
                 settings.watchdog || settings.stagger_time_ms == 0 ? "" : " (off, because the watchdog is off)",

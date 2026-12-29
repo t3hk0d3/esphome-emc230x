@@ -182,6 +182,7 @@ FOUR_CHIPS = SECOND_BUS + chips(
 )
 
 NOT_IN_USE = "Channel 5 is not in the channels list of chip"
+FAN_1 = "name: Fan\n    channel: 1"
 CHANNELS_1_TO_4 = SMALLEST + "  channels: [1, 2, 3, 4]\n"
 
 
@@ -240,6 +241,16 @@ ACCEPTED = {
     "auto_and_another_chip_on_two_buses": SECOND_BUS
     + chips(chip("auto", None, "chip_a", "bus_a"), chip("EMC2305", 0x4D, "chip_b", "bus_b")),
     "auto_on_two_buses": SECOND_BUS + chips(chip("auto", None, "chip_a", "bus_a"), chip("auto", None, "chip_b", "bus_b")),
+    "fan_only_channel": platform("fan", FAN_1),
+    "fan_restore_mode": platform("fan", FAN_1 + "\n    restore_mode: ALWAYS_OFF"),
+    "fan_on_the_same_channel_of_another_chip": chips(chip("EMC2305", 0x4C, "chip_a"), chip("EMC2305", 0x4D, "chip_b"))
+    + "fan:\n  - platform: emc230x\n    emc230x_id: chip_a\n    name: Fan\n    channel: 1\n"
+    + "output:\n  - platform: emc230x\n    emc230x_id: chip_b\n    id: pwm\n    channel: 1\n",
+    "fan_and_output_on_two_channels": platform("fan", FAN_1)
+    + "output:\n  - platform: emc230x\n    emc230x_id: chip\n    id: pwm\n    channel: 2\n",
+    "fan_and_sensors_on_one_channel": platform("fan", FAN_1)
+    + "sensor:\n  - platform: emc230x\n    emc230x_id: chip\n    name: RPM\n    channel: 1\n"
+    + "binary_sensor:\n  - platform: emc230x\n    emc230x_id: chip\n    name: Stall\n    channel: 1\n",
     "pwm_frequency_4.9kHz": SMALLEST + "  pwm_frequency: 4.9kHz\n",
     "pwm_frequency_2.4kHz": SMALLEST + "  pwm_frequency: 2.4kHz\n",
 }
@@ -333,6 +344,21 @@ REFUSED = {
         "initial_value must be from 560 to 3000 RPM",
     ),
     "number_step_0": (platform("number", "name: Target\n    channel: 1\n    step: 0"), "value must be higher than 0"),
+    "fan_without_channel": (platform("fan", "name: Fan"), "'channel' is a required option"),
+    "fan_channel_not_in_use": (platform("fan", "name: Fan\n    channel: 5"), NOT_IN_USE),
+    "fan_and_fan": (
+        platform("fan", FAN_1) + "  - platform: emc230x\n    emc230x_id: chip\n    name: Fan 2\n    channel: 1\n",
+        "Channel 1 of chip is already controlled by another fan",
+    ),
+    "fan_and_output": (
+        platform("fan", FAN_1) + "output:\n  - platform: emc230x\n    emc230x_id: chip\n    id: pwm\n    channel: 1\n",
+        "Channel 1 of chip is already controlled by an output",
+    ),
+    "fan_and_number": (
+        platform("fan", FAN_1)
+        + "number:\n  - platform: emc230x\n    emc230x_id: chip\n    name: Target\n    channel: 1\n",
+        "Channel 1 of chip is already controlled by a number",
+    ),
     "output_channel_not_in_use": (platform("output", "id: pwm\n    channel: 5"), NOT_IN_USE),
     "output_inverted": (platform("output", "id: pwm\n    channel: 1\n    inverted: true"), "would turn full speed into off"),
     "output_power_supply": (
@@ -422,7 +448,7 @@ def generated(tmp_path_factory) -> dict[str, str]:
     """The generated main.cpp of some configurations."""
     folder = tmp_path_factory.mktemp("generated")
     cases = {"all_keys": ALL_KEYS, "two_chips": TWO_CHIPS, "four_chips": FOUR_CHIPS}
-    cases |= {name: ACCEPTED[name] for name in ["auto", "auto_with_channels"]}
+    cases |= {name: ACCEPTED[name] for name in ["auto", "auto_with_channels", "fan_only_channel", "fan_restore_mode"]}
     with ThreadPoolExecutor() as pool:
         return dict(zip(cases, pool.map(lambda case: generated_code(folder / case[0], case[1]), cases.items())))
 
@@ -519,3 +545,12 @@ def test_generated_code__passes_model_and_addresses_on(generated, chip_id, expec
 def test_generated_code__passes_auto_on(generated, name, expected):
     for value in [".model = emc230x::Model::AUTO", *expected]:
         assert value in generated[name]
+
+
+@pytest.mark.parametrize(
+    ("name", "restore_mode"),
+    [("fan_only_channel", "RESTORE_DEFAULT_ON"), ("fan_restore_mode", "ALWAYS_OFF")],
+)
+def test_generated_code__creates_the_fan(generated, name, restore_mode):
+    assert "EMC230xFan(chip, 1)" in generated[name]
+    assert f"set_restore_mode(fan::FanRestoreMode::{restore_mode})" in generated[name]
