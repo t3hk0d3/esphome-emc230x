@@ -23,8 +23,13 @@ UpdateResult Driver::run_update(uint32_t now_ms) {
 
   if (this->last_attempt_failed_) {
     this->clear_readings_();
-    if (now_ms - this->last_ok_ms_ >= LOST_AFTER_MS)
+    if (now_ms - this->last_ok_ms_ >= LOST_AFTER_MS && !this->lost_) {
       this->lost_ = true;
+      // Probably the YAML does not fit the board. This reads other chips, but the pause that follows is long enough for
+      // the watchdog of each of them.
+      if (!this->seen_)
+        this->search_report_ = find_chips(this->bus_, this->settings_.other_addresses);
+    }
     return UpdateResult::FAILED;
   }
   if (start)
@@ -99,6 +104,12 @@ bool Driver::take_watchdog_expired() {
   return expired;
 }
 
+std::optional<SearchReport> Driver::take_search_report() {
+  std::optional<SearchReport> report;
+  report.swap(this->search_report_);
+  return report;
+}
+
 uint8_t Driver::take_lost_tach_signals() {
   const uint8_t channels = this->lost_tach_signals_;
   this->lost_tach_signals_ = 0;
@@ -146,8 +157,10 @@ bool Driver::check_ids_() {
     return false;
   const std::optional<Model> model = model_from_ids(ids[0], ids[1]);
   const uint8_t expected = static_cast<uint8_t>(this->settings_.model);
-  if (model == this->settings_.model)
+  if (model == this->settings_.model) {
+    this->seen_ = true;
     return true;
+  }
   if (!model.has_value()) {
     // Not even a watchdog is switched on: nobody knows what a write does to it.
     this->last_failure_ = ids[1] != MANUFACTURER_ID

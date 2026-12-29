@@ -2330,3 +2330,140 @@ TEST(Driver_run_update, right_chip_comes_after_a_wrong_one__starts) {
   bench.bus.devices[ADDRESS] = &right;
   EXPECT_EQ(bench.update(), UpdateResult::STARTED);
 }
+
+// --- run_update: report for a named model ---
+
+namespace {
+
+/// The number of searches: each reads the IDs at an address where no driver has any business.
+size_t searches(const FakeBus &bus) { return bus.count_accesses_to(0x2C); }
+
+SearchReport report_of(std::initializer_list<FoundChip> chips) {
+  SearchReport report;
+  for (const FoundChip &chip : chips)
+    report.chips[report.count++] = chip;
+  return report;
+}
+
+}  // namespace
+
+TEST(Driver_run_update, chip_never_seen__is_searched_for_once_when_it_counts_as_lost) {
+  BusBench bench(Model::EMC2305);
+  FakeChip elsewhere(Model::EMC2303);
+  bench.bus.devices[0x4C] = &elsewhere;
+  for (int i = 0; i < 3; i++) {
+    bench.update();
+    EXPECT_FALSE(bench.driver.is_lost());
+    EXPECT_EQ(searches(bench.bus), 0u);
+  }
+  bench.update();
+  EXPECT_TRUE(bench.driver.is_lost());
+  EXPECT_EQ(searches(bench.bus), 1u);
+  for (int i = 0; i < 30; i++)
+    bench.update();
+  EXPECT_EQ(searches(bench.bus), 1u);
+}
+
+TEST(Driver_take_search_report, chip_never_seen__gives_the_chips_that_were_found_once) {
+  BusBench bench(Model::EMC2305);
+  FakeChip elsewhere(Model::EMC2303);
+  bench.bus.devices[0x4C] = &elsewhere;
+  EXPECT_EQ(bench.driver.take_search_report(), std::nullopt);
+  for (int i = 0; i < 4; i++)
+    bench.update();
+  EXPECT_EQ(bench.driver.take_search_report(), report_of({{Model::EMC2303, 0x4C}}));
+  for (int i = 0; i < 30; i++) {
+    EXPECT_EQ(bench.driver.take_search_report(), std::nullopt);
+    bench.update();
+  }
+}
+
+TEST(Driver_take_search_report, nothing_on_the_bus__is_empty) {
+  BusBench bench(Model::EMC2305);
+  for (int i = 0; i < 4; i++)
+    bench.update();
+  EXPECT_EQ(bench.driver.take_search_report(), report_of({}));
+}
+
+TEST(Driver_run_update, only_chip_is_elsewhere__is_never_used) {
+  BusBench bench(Model::EMC2305);
+  FakeChip elsewhere;
+  bench.bus.devices[0x4C] = &elsewhere;
+  for (int i = 0; i < 30; i++)
+    EXPECT_NE(bench.update(), UpdateResult::STARTED);
+  EXPECT_TRUE(bench.bus.writes().empty());
+  EXPECT_EQ(bench.bus.count_accesses_to(0x4C), 1u);
+}
+
+TEST(Driver_run_update, search__does_not_count_failed_transfers) {
+  BusBench bench(Model::EMC2305);
+  for (int i = 0; i < 4; i++)
+    bench.update();
+  EXPECT_EQ(searches(bench.bus), 1u);
+  EXPECT_EQ(bench.driver.get_failed_transfers(), 4u);
+}
+
+TEST(Driver_take_search_report, another_model_at_the_address__names_it_and_the_right_one) {
+  BusBench bench(Model::EMC2303);
+  FakeChip wrong(Model::EMC2305), right(Model::EMC2303);
+  bench.bus.devices = {{ADDRESS, &wrong}, {0x4C, &right}};
+  for (int i = 0; i < 4; i++)
+    bench.update();
+  EXPECT_EQ(bench.driver.take_search_report(), report_of({{Model::EMC2305, ADDRESS}, {Model::EMC2303, 0x4C}}));
+}
+
+TEST(Driver_take_search_report, foreign_device_at_the_address__names_the_chip_elsewhere) {
+  BusBench bench(Model::EMC2305);
+  ForeignDevice foreign(0);
+  FakeChip right;
+  bench.bus.devices = {{ADDRESS, &foreign}, {0x4C, &right}};
+  for (int i = 0; i < 4; i++)
+    bench.update();
+  EXPECT_EQ(bench.driver.take_search_report(), report_of({{Model::EMC2305, 0x4C}}));
+}
+
+TEST(Driver_run_update, chip_worked_before_and_drops_out__is_not_searched_for) {
+  BusBench bench(Model::EMC2305);
+  FakeChip chip;
+  bench.bus.devices[ADDRESS] = &chip;
+  bench.update();
+  bench.update();
+  bench.bus.devices.clear();
+  for (int i = 0; i < 30; i++)
+    bench.update();
+  EXPECT_TRUE(bench.driver.is_lost());
+  EXPECT_EQ(searches(bench.bus), 0u);
+  EXPECT_EQ(bench.driver.take_search_report(), std::nullopt);
+}
+
+TEST(Driver_run_update, only_the_first_update_fails__there_is_no_search) {
+  BusBench bench(Model::EMC2305);
+  FakeChip chip;
+  bench.bus.devices[ADDRESS] = &chip;
+  bench.bus.fail_transfer(0);
+  for (int i = 0; i < 10; i++)
+    bench.update();
+  EXPECT_EQ(searches(bench.bus), 0u);
+}
+
+TEST(Driver_run_update, chips_of_others__are_skipped_in_the_search) {
+  Settings settings;
+  settings.other_addresses = 0b010001;  // 0x2C and 0x4C
+  BusBench bench(Model::EMC2305, settings);
+  FakeChip others[3];
+  bench.bus.devices = {{0x2C, &others[0]}, {0x2D, &others[1]}, {0x4C, &others[2]}};
+  for (int i = 0; i < 30; i++)
+    bench.update();
+  EXPECT_EQ(bench.bus.count_accesses_to(0x2C), 0u);
+  EXPECT_EQ(bench.bus.count_accesses_to(0x4C), 0u);
+  EXPECT_EQ(bench.driver.take_search_report(), report_of({{Model::EMC2305, 0x2D}}));
+}
+
+TEST(Driver_run_update, paused_before_the_chip_counts_as_lost__there_is_no_search) {
+  BusBench bench(Model::EMC2305);
+  bench.update();
+  bench.driver.set_paused(true);
+  for (int i = 0; i < 30; i++)
+    bench.update();
+  EXPECT_EQ(searches(bench.bus), 0u);
+}

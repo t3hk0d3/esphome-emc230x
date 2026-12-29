@@ -5,21 +5,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
+#include "register_bus.h"
 #include "registers.h"
+#include "search.h"
 #include "tach_monitor.h"
 
 namespace esphome::emc230x {
-
-/// Access to the registers of the devices on the bus. True means that the transfer worked.
-class RegisterBus {
- public:
-  virtual ~RegisterBus() = default;
-  /// Reads consecutive registers.
-  /// @param device the I2C address
-  virtual bool read(uint8_t device, uint8_t address, uint8_t *data, size_t length) = 0;
-  virtual bool write(uint8_t device, uint8_t address, uint8_t value) = 0;
-};
 
 enum class UpdateResult : uint8_t {
   OK,       // every reading is fresh and every speed was written
@@ -37,6 +30,7 @@ constexpr uint32_t RETRY_PAUSE_MS = 5000;
 struct Settings {
   Model model{Model::EMC2305};
   uint8_t address{0};             // on the I2C bus
+  uint8_t other_addresses{0};     // of other chips that are taken care of; bit n is POSSIBLE_ADDRESSES[n]
   uint8_t channels_in_use{0x1F};  // bit n-1 is channel n
   bool watchdog{true};
   PwmFrequency pwm_frequency{PwmFrequency::HZ_26000};
@@ -103,6 +97,9 @@ class Driver {
   /// True once after an update found that the chip's watchdog had expired.
   bool take_watchdog_expired();
   const Failure &last_failure() const { return this->last_failure_; }
+  /// Which chips are on the bus; once after each search. There is one search, if the chip counts as lost without ever
+  /// having been seen. The driver does not use what it finds.
+  std::optional<SearchReport> take_search_report();
 
  protected:
   struct Channel {
@@ -177,6 +174,8 @@ class Driver {
   bool last_attempt_failed_{false};
   bool last_result_was_ok_{false};
   bool lost_{false};
+  bool seen_{false};  // the right chip has answered since boot
+  std::optional<SearchReport> search_report_;
   bool start_is_due_{true};
   bool paused_{false};
   bool watchdog_expired_{false};

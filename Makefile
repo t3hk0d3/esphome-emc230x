@@ -4,7 +4,8 @@ COMPONENT := components/emc230x
 TEST := $(COMPONENT)/test
 BUILD := build
 # The core has no ESPHome includes, so it builds on the PC.
-SOURCES := $(COMPONENT)/registers.cpp $(COMPONENT)/tach_monitor.cpp $(COMPONENT)/driver.cpp $(wildcard $(TEST)/*.cpp)
+SOURCES := $(COMPONENT)/registers.cpp $(COMPONENT)/tach_monitor.cpp $(COMPONENT)/search.cpp \
+           $(COMPONENT)/driver.cpp $(wildcard $(TEST)/*.cpp)
 OBJECTS := $(SOURCES:%.cpp=$(BUILD)/%.o)
 CXXFLAGS := -std=c++20 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I$(COMPONENT) -MMD -MP
 FORMATTED := $(shell find $(COMPONENT) -name '*.h' -o -name '*.cpp')
