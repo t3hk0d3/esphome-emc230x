@@ -18,6 +18,7 @@
 namespace esphome::emc230x {
 
 /// One EMC230x chip. Channels count from 1, as in the data sheet. All calls belong on ESPHome's main loop.
+/// With `model: auto`, calls for a channel that the chip turns out not to have do nothing.
 ///
 /// The chip's watchdog sets every fan to full speed 4 s after the last access, whatever kind of access that was. So
 /// run_update() is the only call that accesses the chip, and there is no setup().

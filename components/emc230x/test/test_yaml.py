@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import re
 import subprocess
 
 import pytest
@@ -375,8 +376,28 @@ REFUSED = {
 }
 
 
+README = (COMPONENTS.parent / "README.md").read_text()
+README_MODELS = ["EMC2301", "EMC2302", "EMC2303", "EMC2305", "auto"]
+
+
+def readme_examples() -> dict[str, str]:
+    """Every configuration of a chip in the README, by its heading. HEADER replaces what comes before `emc230x:`."""
+    examples = {}
+    for section in re.split(r"^##+ ", README, flags=re.MULTILINE)[1:]:
+        title = section.splitlines()[0]
+        blocks = re.findall(r"^```yaml\n(.*?)^```$", section, flags=re.MULTILINE | re.DOTALL)
+        for block in blocks:
+            if (start := re.search(r"^emc230x:", block, flags=re.MULTILINE)) is not None:
+                examples[f"README: {title}"] = block[start.start() :]
+    return examples
+
+
+ACCEPTED |= readme_examples()
+
+
 def run_esphome(folder: Path, yaml: str, *command: str) -> subprocess.CompletedProcess:
     """Runs without network, so that ESPHome cannot download anything."""
+    folder = folder.parent / re.sub(r"[^\w.%]+", "_", folder.name)
     folder.mkdir(parents=True, exist_ok=True)
     header = HEADER.replace("scan: false", "scan: true") if folder.name == "bus_scan" else HEADER
     if yaml.startswith(MULTIPLEXER):
@@ -409,6 +430,11 @@ def checked(tmp_path_factory) -> dict[str, subprocess.CompletedProcess]:
 @pytest.mark.parametrize("name", ACCEPTED)
 def test_config__is_accepted(checked, name):
     assert checked[name].returncode == 0, checked[name].stdout
+
+
+@pytest.mark.parametrize("model", README_MODELS)
+def test_readme__has_an_example_for_every_model(model):
+    assert any(f"model: {model}" in yaml for yaml in readme_examples().values())
 
 
 def test_config__bus_scan_on__gives_a_warning(checked):
