@@ -72,30 +72,90 @@ void EMC230xComponent::log_result_(UpdateResult result, bool was_lost) {
     }
   }
 
-  if (result == UpdateResult::FAILED && !this->failing_) {
+  if (result == UpdateResult::FAILED) {
     const Failure &failure = this->driver_.last_failure();
-    switch (failure.kind) {
-      case Failure::Kind::SETTINGS_LOST:
-        ESP_LOGW(TAG, "The chip has lost its settings: register 0x%02X is 0x%02X, not 0x%02X", failure.address,
-                 failure.actual, failure.expected);
-        break;
-      case Failure::Kind::NOT_STORED:
-        ESP_LOGW(TAG, "The chip did not store a setting: register 0x%02X is 0x%02X, not 0x%02X", failure.address,
-                 failure.actual, failure.expected);
-        break;
-      default:
-        ESP_LOGW(TAG, "No answer at register 0x%02X", failure.address);
-        break;
-    }
+    const bool is_wrong_chip =
+        failure.kind == Failure::Kind::WRONG_MODEL || failure.kind == Failure::Kind::OTHER_DEVICE;
+    if (!this->failing_ || (is_wrong_chip && failure.kind != this->wrong_chip_))
+      this->log_failure_(failure);
+    if (is_wrong_chip)
+      this->wrong_chip_ = failure.kind;
     this->failing_ = true;
     this->status_set_warning();
   }
   if (this->driver_.is_lost() && !was_lost)
     ESP_LOGE(TAG, "Chip lost: no good update for 3 s. Trying again every 5 s");
+  const std::optional<SearchReport> report = this->driver_.take_search_report();
+  if (report.has_value())
+    this->log_search_report_(*report);
   if (result == UpdateResult::OK && this->failing_) {
     ESP_LOGI(TAG, "The chip works again");
     this->failing_ = false;
+    this->wrong_chip_ = Failure::Kind::NONE;
     this->status_clear_warning();
+  }
+}
+
+void EMC230xComponent::log_failure_(const Failure &failure) {
+  const uint8_t device = this->driver_.get_address();
+  switch (failure.kind) {
+    case Failure::Kind::SETTINGS_LOST:
+      ESP_LOGW(TAG, "The chip has lost its settings: register 0x%02X is 0x%02X, not 0x%02X", failure.address,
+               failure.actual, failure.expected);
+      break;
+    case Failure::Kind::NOT_STORED:
+      ESP_LOGW(TAG, "The chip did not store a setting: register 0x%02X is 0x%02X, not 0x%02X", failure.address,
+               failure.actual, failure.expected);
+      break;
+    case Failure::Kind::WRONG_MODEL: {
+      const char *expected = model_name(static_cast<Model>(failure.expected));
+      const char *actual = model_name(static_cast<Model>(failure.actual));
+      if (this->settings_.model == Model::AUTO) {
+        ESP_LOGE(TAG, "The chip at 0x%02X is now an %s, not the %s that was found first. Restart the ESP32 to use it",
+                 device, actual, expected);
+      } else {
+        ESP_LOGE(TAG, "The chip at 0x%02X is an %s, not an %s. Set 'model: %s'", device, actual, expected, actual);
+      }
+      ESP_LOGE(TAG, "It is not controlled. Its watchdog sets all its fans to full speed");
+      break;
+    }
+    case Failure::Kind::OTHER_DEVICE:
+      ESP_LOGE(TAG, "The device at 0x%02X is not an EMC230x: register 0x%02X is 0x%02X, not 0x%02X. Check 'address'",
+               device, failure.address, failure.actual, failure.expected);
+      break;
+    case Failure::Kind::NOT_FOUND:
+    case Failure::Kind::SEVERAL_FOUND:
+      break;  // the search report says more
+    default:
+      ESP_LOGW(TAG, "No answer at register 0x%02X", failure.address);
+      break;
+  }
+}
+
+void EMC230xComponent::log_search_report_(const SearchReport &report) {
+  const bool is_auto = this->settings_.model == Model::AUTO;
+  if (report.count == 0) {
+    ESP_LOGE(TAG, "No %sEMC230x answers on the I2C bus. Check the wiring and the supply",
+             this->settings_.other_addresses != 0 ? "other " : "");
+    return;
+  }
+  if (is_auto && report.count == 1) {
+    ESP_LOGI(TAG, "Found an %s at 0x%02X", model_name(report.chips[0].model), report.chips[0].address);
+    const uint8_t missing = this->settings_.channels_listed ? this->driver_.get_missing_channels() : 0;
+    if (missing != 0) {
+      ESP_LOGW(TAG, "The channels list has channels that an %s does not have: 0x%02X (bit 0 is channel 1)",
+               model_name(report.chips[0].model), missing);
+    }
+    return;
+  }
+  if (is_auto) {
+    ESP_LOGE(TAG, "'model: auto' needs exactly one chip on the bus, but there are %u. None of them is controlled",
+             report.count);
+  }
+  for (uint8_t i = 0; i < report.count; i++) {
+    const FoundChip &chip = report.chips[i];
+    ESP_LOGW(TAG, "Found an %s. To use it, set 'model: %s' and 'address: 0x%02X'", model_name(chip.model),
+             model_name(chip.model), chip.address);
   }
 }
 
@@ -132,9 +192,12 @@ void EMC230xComponent::publish_() {
 void EMC230xComponent::dump_config() {
   static const char *const PWM_FREQUENCIES[] = {"26 kHz", "19.5 kHz", "4.9 kHz", "2.4 kHz"};
   const Settings &settings = this->settings_;
+  const bool is_known = this->driver_.get_model() != Model::AUTO;
   ESP_LOGCONFIG(TAG,
                 "EMC230x:\n"
-                "  Channels: %u, in use: 0x%02X (bit 0 is channel 1)\n"
+                "  Model: %s%s\n"
+                "  Address: 0x%02X%s\n"
+                "  Channels in use: 0x%02X (bit 0 is channel 1)\n"
                 "  Watchdog: %s\n"
                 "  PWM frequency: %s\n"
                 "  Tach: %u edges, multiplier %u, lowest speed %.0f RPM\n"
@@ -143,14 +206,14 @@ void EMC230xComponent::dump_config() {
                 "  Noise filter: %s\n"
                 "  Fan alerts: %s\n"
                 "  Minimum drive for targets: %.0f %%",
-                channel_count(settings.model), settings.channels_in_use, ONOFF(settings.watchdog),
-                PWM_FREQUENCIES[static_cast<uint8_t>(settings.pwm_frequency)], settings.tach_edges,
-                settings.tach_multiplier,
+                model_name(this->driver_.get_model()), settings.model == Model::AUTO && is_known ? " (auto)" : "",
+                this->driver_.get_address(), is_known ? "" : " (not found yet)", settings.channels_in_use,
+                ONOFF(settings.watchdog), PWM_FREQUENCIES[static_cast<uint8_t>(settings.pwm_frequency)],
+                settings.tach_edges, settings.tach_multiplier,
                 rpm_from_count(MAX_TURNING_COUNT, settings.tach_edges, settings.tach_multiplier).rpm,
                 settings.ramp_time_ms, settings.stagger_time_ms,
                 settings.watchdog || settings.stagger_time_ms == 0 ? "" : " (off, because the watchdog is off)",
                 ONOFF(settings.noise_filter), ONOFF(settings.fan_alerts), settings.min_drive / 2.55f);
-  LOG_I2C_DEVICE(this);
   LOG_UPDATE_INTERVAL(this);
 }
 

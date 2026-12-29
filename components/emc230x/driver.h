@@ -32,6 +32,7 @@ struct Settings {
   uint8_t address{0};             // on the I2C bus
   uint8_t other_addresses{0};     // of other chips that are taken care of; bit n is POSSIBLE_ADDRESSES[n]
   uint8_t channels_in_use{0x1F};  // bit n-1 is channel n
+  bool channels_listed{false};    // by the user; the driver does not care, but a warning may
   bool watchdog{true};
   PwmFrequency pwm_frequency{PwmFrequency::HZ_26000};
   uint8_t tach_edges{5};

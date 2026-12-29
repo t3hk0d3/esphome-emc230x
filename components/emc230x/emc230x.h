@@ -74,6 +74,8 @@ class EMC230xComponent final : public PollingComponent, public i2c::I2CDevice {
 
  protected:
   void log_result_(UpdateResult result, bool was_lost);
+  void log_failure_(const Failure &failure);
+  void log_search_report_(const SearchReport &report);
   void publish_();
 
   Settings settings_;  // as in the YAML
@@ -96,6 +98,8 @@ class EMC230xComponent final : public PollingComponent, public i2c::I2CDevice {
   BusAdapter bus_adapter_;
   Driver driver_;
   bool failing_{false};  // from the first failed update to the next OK
+  // The last failure that shows a wrong chip, until the next OK. It is worth a line even after another failure.
+  Failure::Kind wrong_chip_{Failure::Kind::NONE};
 
 #ifdef USE_SENSOR
   std::array<sensor::Sensor *, MAX_CHANNELS> rpm_sensors_{};

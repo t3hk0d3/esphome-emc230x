@@ -128,6 +128,59 @@ power_supply:
   pin: 5
 """
 
+SECOND_BUS = """
+i2c:
+  - id: bus_a
+    sda: 19
+    scl: 18
+    scan: false
+  - id: bus_b
+    sda: 21
+    scl: 22
+    scan: false
+"""
+
+MULTIPLEXER = """
+tca9548a:
+  address: 0x70
+  i2c_id: bus_main
+  channels:
+    - bus_id: bus_a
+      channel: 0
+    - bus_id: bus_b
+      channel: 1
+"""
+
+ADDRESSES = {
+    "EMC2301": [0x2F],
+    "EMC2302": [0x2E, 0x2F],
+    "EMC2303": [0x2C, 0x2D, 0x2E, 0x2F, 0x4C, 0x4D],
+    "EMC2305": [0x2C, 0x2D, 0x2E, 0x2F, 0x4C, 0x4D],
+}
+
+
+def chip(model: str, address: int | None = None, chip_id: str = "chip", bus: str | None = None) -> str:
+    """One entry of the list under `emc230x:`."""
+    lines = [f"- id: {chip_id}", f"  model: {model}", "  update_interval: 1s"]
+    if address is not None:
+        lines.append(f"  address: 0x{address:02X}")
+    if bus is not None:
+        lines.append(f"  i2c_id: {bus}")
+    return "".join(f"  {line}\n" for line in lines)
+
+
+def chips(*entries: str) -> str:
+    return "emc230x:\n" + "".join(entries)
+
+
+# Three chips on one bus and a fourth on another one, so that every chip has other addresses to skip in a search
+FOUR_CHIPS = SECOND_BUS + chips(
+    chip("EMC2303", 0x2C, "chip_a", "bus_a"),
+    chip("EMC2302", 0x2E, "chip_b", "bus_a"),
+    chip("EMC2305", 0x4D, "chip_c", "bus_a"),
+    chip("EMC2301", None, "chip_d", "bus_b"),
+)
+
 NOT_IN_USE = "Channel 5 is not in the channels list of chip"
 CHANNELS_1_TO_4 = SMALLEST + "  channels: [1, 2, 3, 4]\n"
 
@@ -167,6 +220,26 @@ ACCEPTED = {
     "number_multiplier_8_with_max_value": platform("number", "name: Target\n    channel: 1\n    max_value: 8000").replace(
         "number:", "  tach_multiplier: 8\nnumber:"
     ),
+    **{
+        f"{model}_at_0x{address:02X}": chips(chip(model, address))
+        for model, addresses in ADDRESSES.items()
+        for address in addresses
+    },
+    "emc2301_without_address": chips(chip("EMC2301")),
+    "model_in_lower_case": chips(chip("emc2303", 0x2C)),
+    "emc2303_all_channels": chips(chip("EMC2303", 0x2C) + "    channels: [1, 2, 3]\n"),
+    "auto": chips(chip("auto")),
+    "auto_with_channels": chips(chip("auto") + "    channels: [1, 5]\n"),
+    "auto_output_on_channel_5": chips(chip("auto"))
+    + "output:\n  - platform: emc230x\n    emc230x_id: chip\n    id: pwm\n    channel: 5\n",
+    "four_chips": FOUR_CHIPS,
+    "same_address_on_two_buses": SECOND_BUS
+    + chips(chip("EMC2305", 0x4D, "chip_a", "bus_a"), chip("EMC2305", 0x4D, "chip_b", "bus_b")),
+    "same_address_behind_a_multiplexer": MULTIPLEXER
+    + chips(chip("EMC2305", 0x4D, "chip_a", "bus_a"), chip("EMC2305", 0x4D, "chip_b", "bus_b")),
+    "auto_and_another_chip_on_two_buses": SECOND_BUS
+    + chips(chip("auto", None, "chip_a", "bus_a"), chip("EMC2305", 0x4D, "chip_b", "bus_b")),
+    "auto_on_two_buses": SECOND_BUS + chips(chip("auto", None, "chip_a", "bus_a"), chip("auto", None, "chip_b", "bus_b")),
     "pwm_frequency_4.9kHz": SMALLEST + "  pwm_frequency: 4.9kHz\n",
     "pwm_frequency_2.4kHz": SMALLEST + "  pwm_frequency: 2.4kHz\n",
 }
@@ -176,7 +249,45 @@ REFUSED = {
     "no_update_interval": (without("update_interval"), "'update_interval' is a required option"),
     "no_address": (without("address"), "'address' is a required option"),
     "no_model": (without("model"), "'model' is a required option"),
-    "model_emc2301": (SMALLEST.replace("EMC2305", "EMC2301"), "Unknown value 'EMC2301'"),
+    "model_emc2304": (chips(chip("EMC2304", 0x2F)), "Unknown value 'EMC2304'"),
+    **{
+        f"{model}_at_0x{address:02X}": (
+            chips(chip(model, address)),
+            f"An {model} cannot have the address 0x{address:02X}, only {', '.join(f'0x{it:02X}' for it in ADDRESSES[model])}",
+        )
+        for model, address in [("EMC2301", 0x2E), ("EMC2302", 0x2D), ("EMC2303", 0x4E), ("EMC2305", 0x2B)]
+    },
+    **{
+        f"{model}_without_address": (chips(chip(model)), "'address' is a required option")
+        for model in ["EMC2302", "EMC2303"]
+    },
+    "emc2301_with_channel_2": (
+        chips(chip("EMC2301") + "    channels: [1, 2]\n"),
+        "Channel 2 does not exist: an EMC2301 has 1 fan",
+    ),
+    "emc2303_with_channel_4": (
+        chips(chip("EMC2303", 0x2C) + "    channels: [4]\n"),
+        "Channel 4 does not exist: an EMC2303 has 3 fans",
+    ),
+    "emc2302_output_on_channel_3": (
+        chips(chip("EMC2302", 0x2E))
+        + "output:\n  - platform: emc230x\n    emc230x_id: chip\n    id: pwm\n    channel: 3\n",
+        "Channel 3 is not in the channels list of chip",
+    ),
+    "auto_with_address": (chips(chip("auto", 0x2F)), "'model: auto' finds the address by itself"),
+    "auto_with_channel_6": (chips(chip("auto") + "    channels: [6]\n"), "value must be at most 5"),
+    "same_address_twice": (
+        chips(chip("EMC2305", 0x2F, "chip_a"), chip("EMC2301", None, "chip_b")),
+        "chip_a and chip_b have the same address 0x2F on the same I2C bus",
+    ),
+    "auto_and_another_chip_on_the_bus": (
+        chips(chip("EMC2305", 0x4D, "chip_a"), chip("auto", None, "chip_b")),
+        "'model: auto' is for a single chip on the bus, but chip_a is on it too",
+    ),
+    "auto_twice_on_the_bus": (
+        chips(chip("auto", None, "chip_a"), chip("auto", None, "chip_b")),
+        "'model: auto' is for a single chip on the bus, but chip_b is on it too",
+    ),
     "update_interval_5s_watchdog_on": (SMALLEST.replace("1s", "5s"), "the watchdog would expire between updates"),
     "channels_empty": (SMALLEST + "  channels: []\n", "length of value must be at least 1"),
     "channels_with_6": (SMALLEST + "  channels: [1, 6]\n", "value must be at most 5"),
@@ -242,6 +353,11 @@ def run_esphome(folder: Path, yaml: str, *command: str) -> subprocess.CompletedP
     """Runs without network, so that ESPHome cannot download anything."""
     folder.mkdir(parents=True, exist_ok=True)
     header = HEADER.replace("scan: false", "scan: true") if folder.name == "bus_scan" else HEADER
+    if yaml.startswith(MULTIPLEXER):
+        header += "  id: bus_main\n"
+    if yaml.startswith(SECOND_BUS):
+        # The ESP32-C6 has only one bus.
+        header = header[: header.index("i2c:")].replace("esp32-c6-devkitc-1", "esp32dev")
     (folder / "test.yaml").write_text(header + yaml)
     return subprocess.run(
         ["unshare", "-rn", "esphome", *command, "test.yaml"],
@@ -303,9 +419,10 @@ def generated_code(folder: Path, yaml: str) -> str:
 
 @pytest.fixture(scope="session")
 def generated(tmp_path_factory) -> dict[str, str]:
-    """The generated main.cpp of both configurations."""
+    """The generated main.cpp of some configurations."""
     folder = tmp_path_factory.mktemp("generated")
-    cases = {"all_keys": ALL_KEYS, "two_chips": TWO_CHIPS}
+    cases = {"all_keys": ALL_KEYS, "two_chips": TWO_CHIPS, "four_chips": FOUR_CHIPS}
+    cases |= {name: ACCEPTED[name] for name in ["auto", "auto_with_channels"]}
     with ThreadPoolExecutor() as pool:
         return dict(zip(cases, pool.map(lambda case: generated_code(folder / case[0], case[1]), cases.items())))
 
@@ -313,6 +430,8 @@ def generated(tmp_path_factory) -> dict[str, str]:
 @pytest.mark.parametrize(
     "expected",
     [
+        ".model = emc230x::Model::EMC2305",
+        ".address = 0x4D",
         ".channels_in_use = 0x0F",
         ".watchdog = false",
         ".pwm_frequency = emc230x::PwmFrequency::HZ_19531",
@@ -324,7 +443,7 @@ def generated(tmp_path_factory) -> dict[str, str]:
         ".fan_alerts = true",
         ".min_drive = 26",
         "chip->set_update_interval(4294967295UL)",
-        "chip->set_i2c_address(0x4D)",
+        "chip->set_i2c_bus(",
         "chip->set_rpm_sensor(2, ",
         "chip->set_stall_binary_sensor(2, ",
         "chip->set_failed_transfers_sensor(",
@@ -362,3 +481,41 @@ def test_generated_code__passes_all_keys_on(generated, expected):
 )
 def test_generated_code__keeps_two_chips_apart(generated, expected):
     assert expected in generated["two_chips"]
+
+
+def settings_of(code: str, chip_id: str) -> str:
+    """The settings that a chip is created with."""
+    (settings,) = [line for line in code.split(";") if f"{chip_id} = new" in line or f"new({chip_id}" in line]
+    return settings
+
+
+@pytest.mark.parametrize(
+    ("chip_id", "expected"),
+    [
+        ("chip_a", [".model = emc230x::Model::EMC2303", ".address = 0x2C", ".channels_in_use = 0x07"]),
+        ("chip_b", [".model = emc230x::Model::EMC2302", ".address = 0x2E", ".channels_in_use = 0x03"]),
+        ("chip_c", [".model = emc230x::Model::EMC2305", ".address = 0x4D", ".channels_in_use = 0x1F"]),
+        ("chip_d", [".model = emc230x::Model::EMC2301", ".address = 0x2F", ".channels_in_use = 0x01"]),
+        # Bit n is POSSIBLE_ADDRESSES[n] in registers.h.
+        ("chip_a", [".other_addresses = 0x24"]),
+        ("chip_b", [".other_addresses = 0x21"]),
+        ("chip_c", [".other_addresses = 0x05"]),
+        ("chip_d", [".other_addresses = 0x00"]),
+    ],
+)
+def test_generated_code__passes_model_and_addresses_on(generated, chip_id, expected):
+    settings = settings_of(generated["four_chips"], chip_id)
+    for value in expected:
+        assert value in settings
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("auto", [".address = 0x00", ".channels_in_use = 0x1F", ".channels_listed = false"]),
+        ("auto_with_channels", [".address = 0x00", ".channels_in_use = 0x11", ".channels_listed = true"]),
+    ],
+)
+def test_generated_code__passes_auto_on(generated, name, expected):
+    for value in [".model = emc230x::Model::AUTO", *expected]:
+        assert value in generated[name]

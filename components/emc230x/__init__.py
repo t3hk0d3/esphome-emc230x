@@ -1,8 +1,10 @@
 """Microchip EMC230x I2C fan controllers."""
 
+from dataclasses import dataclass
 import logging
 
 import esphome.codegen as cg
+from esphome.cpp_generator import MockObj
 from esphome.components import i2c
 import esphome.config_validation as cv
 from esphome.const import (
@@ -15,12 +17,13 @@ from esphome.const import (
     CONF_SCAN,
     CONF_UPDATE_INTERVAL,
 )
-from esphome.core import HexInt, TimePeriodMilliseconds
+from esphome.core import CORE, HexInt, TimePeriodMilliseconds
 import esphome.final_validate as fv
 from esphome.types import ConfigType
 
 _LOGGER = logging.getLogger(__name__)
 
+DOMAIN = "emc230x"
 DEPENDENCIES = ["i2c"]
 MULTI_CONF = True
 
@@ -42,7 +45,28 @@ PwmFrequency = emc230x_ns.enum("PwmFrequency", is_class=True)
 
 Model = emc230x_ns.enum("Model", is_class=True)
 
-MODELS = {"EMC2305": Model.EMC2305}
+# In the order of POSSIBLE_ADDRESSES in registers.h: bit n of a mask of addresses is the address with index n here.
+POSSIBLE_ADDRESSES = (0x2C, 0x2D, 0x2E, 0x2F, 0x4C, 0x4D)
+
+
+@dataclass(frozen=True)
+class ModelInfo:
+    """What the YAML can check. The driver has its own copy in registers.cpp."""
+
+    code: MockObj
+    channel_count: int
+    addresses: tuple[int, ...]
+
+
+MODEL_AUTO = "AUTO"
+
+MODELS = {
+    "EMC2301": ModelInfo(Model.EMC2301, 1, (0x2F,)),
+    "EMC2302": ModelInfo(Model.EMC2302, 2, (0x2E, 0x2F)),
+    "EMC2303": ModelInfo(Model.EMC2303, 3, POSSIBLE_ADDRESSES),
+    "EMC2305": ModelInfo(Model.EMC2305, 5, POSSIBLE_ADDRESSES),
+    MODEL_AUTO: ModelInfo(Model.AUTO, 5, ()),
+}
 
 # In Hz, as written in the YAML; the names carry the data sheet's exact values (table 4-2).
 PWM_FREQUENCIES = {
@@ -118,12 +142,48 @@ def validate_interval(config: ConfigType) -> ConfigType:
     return config
 
 
+def validate_model_address(config: ConfigType) -> ConfigType:
+    model = config[CONF_MODEL]
+    possible = MODELS[model].addresses
+    if model == MODEL_AUTO:
+        if CONF_ADDRESS in config:
+            raise cv.Invalid(
+                "'model: auto' finds the address by itself. Remove 'address', or name the model", path=[CONF_ADDRESS]
+            )
+        return config
+    names = ", ".join(f"0x{address:02X}" for address in possible)
+    if CONF_ADDRESS not in config:
+        if len(possible) > 1:
+            raise cv.Invalid(f"'address' is a required option. An {model} has one of these: {names}")
+        return {**config, CONF_ADDRESS: possible[0]}
+    if config[CONF_ADDRESS] not in possible:
+        raise cv.Invalid(
+            f"An {model} cannot have the address 0x{config[CONF_ADDRESS]:02X}, only {names}", path=[CONF_ADDRESS]
+        )
+    return config
+
+
+def validate_model_channels(config: ConfigType) -> ConfigType:
+    count = MODELS[config[CONF_MODEL]].channel_count
+    for channel in config.get(CONF_CHANNELS, []):
+        if channel > count:
+            raise cv.Invalid(
+                f"Channel {channel} does not exist: an {config[CONF_MODEL]} has {count} fan{'s' if count > 1 else ''}",
+                path=[CONF_CHANNELS],
+            )
+    return config
+
+
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(EMC230xComponent),
             cv.Required(CONF_MODEL): cv.one_of(*MODELS, upper=True),
-            cv.Optional(CONF_CHANNELS, default=[1, 2, 3, 4, 5]): validate_channels,
+            # All that the model has by default, see channels_of().
+            cv.Optional(CONF_CHANNELS): validate_channels,
+            # Depends on the model, see validate_model_address().
+            cv.Optional(CONF_ADDRESS): cv.i2c_address,
+            cv.GenerateID(CONF_I2C_ID): cv.use_id(i2c.I2CBus),
             cv.Optional(CONF_WATCHDOG, default=True): cv.boolean,
             cv.Optional(CONF_PWM_FREQUENCY, default="26kHz"): validate_pwm_frequency,
             cv.Optional(CONF_TACH_EDGES, default=5): cv.one_of(3, 5, 7, 9, int=True),
@@ -138,11 +198,24 @@ CONFIG_SCHEMA = cv.All(
     )
     # No default interval on purpose: with a timer, the chip's watchdog is fed even when the code that sets the speeds
     # has stopped. Whoever relies on it must say "never", and must not lose that by forgetting a line.
-    .extend(cv.polling_component_schema(None))
-    .extend(i2c.i2c_device_schema(None)),
+    .extend(cv.polling_component_schema(None)),
+    validate_model_address,
+    validate_model_channels,
     validate_interval,
     validate_stagger_watchdog,
 )
+
+
+def channels_of(config: ConfigType) -> list[int]:
+    return config.get(CONF_CHANNELS, list(range(1, MODELS[config[CONF_MODEL]].channel_count + 1)))
+
+
+def others_on_the_bus(config: ConfigType, all_configs: list[ConfigType]) -> list[ConfigType]:
+    return [
+        other
+        for other in all_configs
+        if other[CONF_ID].id != config[CONF_ID].id and other[CONF_I2C_ID].id == config[CONF_I2C_ID].id
+    ]
 
 
 def config_of(component_id) -> ConfigType:
@@ -160,7 +233,25 @@ def final_validate_bus(config: ConfigType) -> ConfigType:
     return config
 
 
-FINAL_VALIDATE_SCHEMA = final_validate_bus
+def final_validate_others(config: ConfigType) -> ConfigType:
+    """Refuses two entries for what may be one chip: each would undo what the other one sets."""
+    for other in others_on_the_bus(config, fv.full_config.get()[DOMAIN]):
+        if config[CONF_MODEL] == MODEL_AUTO:
+            raise cv.Invalid(
+                f"'model: auto' is for a single chip on the bus, but {other[CONF_ID]} is on it too. Name the model and "
+                "the address of each",
+                path=[CONF_MODEL],
+            )
+        if other.get(CONF_ADDRESS) == config[CONF_ADDRESS]:
+            first, second = sorted([config[CONF_ID].id, other[CONF_ID].id])
+            raise cv.Invalid(
+                f"{first} and {second} have the same address 0x{config[CONF_ADDRESS]:02X} on the same I2C bus",
+                path=[CONF_ADDRESS],
+            )
+    return config
+
+
+FINAL_VALIDATE_SCHEMA = cv.All(final_validate_bus, final_validate_others)
 
 # For the platforms
 CHANNEL_SCHEMA = cv.Schema(
@@ -176,7 +267,7 @@ def final_validate_channel(config: ConfigType) -> ConfigType:
     if CONF_CHANNEL not in config:
         return config
     chip_id = config[CONF_EMC230X_ID]
-    if config[CONF_CHANNEL] not in config_of(chip_id)[CONF_CHANNELS]:
+    if config[CONF_CHANNEL] not in channels_of(config_of(chip_id)):
         raise cv.Invalid(
             f"Channel {config[CONF_CHANNEL]} is not in the channels list of {chip_id}",
             path=[CONF_CHANNEL],
@@ -185,11 +276,14 @@ def final_validate_channel(config: ConfigType) -> ConfigType:
 
 
 async def to_code(config: ConfigType) -> None:
+    others = [other[CONF_ADDRESS] for other in others_on_the_bus(config, CORE.config[DOMAIN])]
     settings = cg.StructInitializer(
         Settings,
-        ("model", MODELS[config[CONF_MODEL]]),
-        ("address", HexInt(config[CONF_ADDRESS])),
-        ("channels_in_use", HexInt(sum(1 << (channel - 1) for channel in config[CONF_CHANNELS]))),
+        ("model", MODELS[config[CONF_MODEL]].code),
+        ("address", HexInt(config.get(CONF_ADDRESS, 0))),
+        ("other_addresses", HexInt(sum(1 << POSSIBLE_ADDRESSES.index(address) for address in others))),
+        ("channels_in_use", HexInt(sum(1 << (channel - 1) for channel in channels_of(config)))),
+        ("channels_listed", CONF_CHANNELS in config),
         ("watchdog", config[CONF_WATCHDOG]),
         ("pwm_frequency", PWM_FREQUENCIES[config[CONF_PWM_FREQUENCY]]),
         ("tach_edges", config[CONF_TACH_EDGES]),
@@ -202,4 +296,5 @@ async def to_code(config: ConfigType) -> None:
     )
     var = cg.new_Pvariable(config[CONF_ID], settings)
     await cg.register_component(var, config)
-    await i2c.register_i2c_device(var, config)
+    # The driver has the address, because with "auto" it is not known yet.
+    cg.add(var.set_i2c_bus(await cg.get_variable(config[CONF_I2C_ID])))
