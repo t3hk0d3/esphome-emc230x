@@ -59,7 +59,7 @@ binary_sensor:
     name: "Fan 1 Stall"
 ```
 
-`@main` is the newest state. To stay on one version, name a [release](https://github.com/t3hk0d3/esphome-emc230x/releases) instead, for example `@v0.2.1`. The README of that version lists the keys it knows.
+`@main` is the newest state. To stay on one version, name a [release](https://github.com/t3hk0d3/esphome-emc230x/releases) instead, for example `@v0.3.0`. The README of that version lists the keys it knows.
 
 `scan: false` matters: a bus scan touches the chip at every start, before the driver has put the fans in a safe state. ESPHome scans by default, so the component warns if you forget it.
 
@@ -242,7 +242,7 @@ See [`model: auto`](#model-auto) for its limits.
 - **Another chip of the family:** the driver does not control it, because it could leave fans off that it does not know of. It only switches the chip's watchdog on, even with `watchdog: false`, and leaves it alone. With one update per second, all fans are at full speed after about 7 s and stay there. The log names both models and the line to change.
 - **Any other device:** the driver writes nothing to it.
 
-**You do not know the address?** Enter any that the model can have. If the chip has not answered 3 s after the first update, the driver looks once at all six possible addresses and logs what it finds, for example:
+**You do not know the address?** Enter any that the model can have. If no update has worked 3 s after the first one, the driver looks once at the six possible addresses, except those of your other `emc230x` entries, and logs what it finds, for example:
 
 ```
 Found an EMC2303. To use it, set 'model: EMC2303' and 'address: 0x2C'
@@ -260,7 +260,8 @@ The driver looks for the chip by itself and uses it, so one firmware fits boards
 | none | The updates fail, and the driver keeps looking. |
 | several | It controls none of them, and only switches their watchdogs on, so all their fans go to full speed. The log lists them. |
 
-- **It is for one chip per bus.** The YAML refuses it next to another `emc230x` on the same bus. If there is a second chip that the YAML does not mention, and the right one does not answer, the driver takes the wrong one, and nobody controls the other.
+- **It is for one chip per bus.** The YAML refuses it next to another `emc230x` on the same bus, or behind a multiplexer with one in front of it. If there is a second chip that the YAML does not mention, and the right one does not answer, the driver takes the wrong one, and nobody controls the other.
+- **Other kinds of devices** at `0x2C` to `0x2F`, `0x4C` or `0x4D` are asked for their ID, too: at every search until a chip is found, and once when a named model does not answer. That sends them the byte `0xFD`. Most devices take it for a register number and do nothing, but some simple ones, such as digital potentiometers, may take it for a value.
 - **Fans that the chip does not have** cannot be refused before flashing. Their fans, outputs and targets do nothing, and their sensors are unknown. There is one warning in the log if you have listed them under `channels`.
 
 ## Fans

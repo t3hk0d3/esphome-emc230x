@@ -2379,8 +2379,8 @@ TEST(Driver_run_update, right_chip_comes_after_a_wrong_one__starts) {
 
 namespace {
 
-/// The number of searches: each reads the IDs at an address where no driver has any business.
-size_t searches(const FakeBus &bus) { return bus.count_accesses_to(0x2C); }
+/// The number of searches that found nothing at 0x2C. If they found a chip elsewhere, they looked there twice.
+size_t searches(const FakeBus &bus, size_t looks = 1) { return bus.count_accesses_to(0x2C) / looks; }
 
 SearchReport report_of(std::initializer_list<FoundChip> chips) {
   SearchReport report;
@@ -2402,10 +2402,10 @@ TEST(Driver_run_update, chip_never_seen__is_searched_for_once_when_it_counts_as_
   }
   bench.update();
   EXPECT_TRUE(bench.driver.is_lost());
-  EXPECT_EQ(searches(bench.bus), 1u);
+  EXPECT_EQ(searches(bench.bus, 2), 1u);
   for (int i = 0; i < 30; i++)
     bench.update();
-  EXPECT_EQ(searches(bench.bus), 1u);
+  EXPECT_EQ(searches(bench.bus, 2), 1u);
 }
 
 TEST(Driver_take_search_report, chip_never_seen__gives_the_chips_that_were_found_once) {
@@ -2666,7 +2666,7 @@ TEST(Driver_run_update, auto_with_several_chips_and_one_write_fails__the_others_
   BusBench bench(Model::AUTO);
   FakeChip first(Model::EMC2303), second(Model::EMC2305);
   bench.bus.devices = {{0x2C, &first}, {0x4D, &second}};
-  bench.bus.fail_transfer(6);  // the first after the search
+  bench.bus.fail_transfer(10);  // the first after the search: 6 addresses, and the 4 empty ones again
   EXPECT_EQ(bench.update(), UpdateResult::FAILED);
   EXPECT_EQ(bench.driver.last_failure().kind, Failure::Kind::SEVERAL_FOUND);
   EXPECT_EQ(bench.driver.get_failed_transfers(), 1u);
@@ -2674,6 +2674,20 @@ TEST(Driver_run_update, auto_with_several_chips_and_one_write_fails__the_others_
   EXPECT_EQ(second.registers[0x20], 0x60);
   bench.update();
   EXPECT_EQ(first.registers[0x20], 0x60);
+}
+
+TEST(Driver_run_update, auto_with_two_chips_and_any_read_of_the_search_fails__uses_neither) {
+  for (size_t k = 0; k < 10; k++) {
+    SCOPED_TRACE(k);
+    BusBench bench(Model::AUTO);
+    FakeChip first(Model::EMC2305), second(Model::EMC2302);
+    bench.bus.devices = {{0x2C, &first}, {0x2E, &second}};
+    bench.bus.fail_transfer(k);
+    EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+    EXPECT_EQ(bench.driver.last_failure().kind, Failure::Kind::SEVERAL_FOUND);
+    EXPECT_EQ(first.registers[0x20], 0x60);
+    EXPECT_EQ(second.registers[0x20], 0x60);
+  }
 }
 
 TEST(Driver_run_update, auto_and_all_but_one_of_several_chips_go__uses_the_last_one) {
@@ -2697,7 +2711,7 @@ TEST(Driver_run_update, auto_and_the_chip_drops_out__stays_with_its_address) {
   for (int i = 0; i < 20; i++)
     EXPECT_NE(bench.update(), UpdateResult::STARTED);
   EXPECT_EQ(searches(bench.bus), before);
-  EXPECT_EQ(bench.bus.count_accesses_to(0x4C), 1u) << "the first search";
+  EXPECT_EQ(bench.bus.count_accesses_to(0x4C), 2u) << "the first search";
   bench.bus.devices[0x2D] = &chip;
   std::vector<UpdateResult> results;
   for (int i = 0; i < 6; i++)
@@ -2716,8 +2730,8 @@ TEST(Driver_run_update, auto_and_transfer_k_of_the_first_update_fails__no_other_
     FakeChip chip(Model::EMC2303);
     bench.bus.devices[0x2D] = &chip;
     bench.bus.fail_transfer(k);
-    // An address without a chip may just as well fail.
-    const bool harmless = k < 6 && k != 1;
+    // The search reads 6 addresses, and the 5 empty ones again. Without the chip's own answer it finds nothing.
+    const bool harmless = k < 11 && k != 1;
     EXPECT_EQ(bench.update(), harmless ? UpdateResult::STARTED : UpdateResult::FAILED);
     EXPECT_EQ(bench.update(), harmless ? UpdateResult::OK : UpdateResult::STARTED);
     for (const BusAccess &it : bench.bus.writes())

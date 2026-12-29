@@ -2,6 +2,7 @@
 
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
 
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
@@ -59,16 +60,18 @@ void EMC230xComponent::set_paused(bool paused) {
 
 // One line per event. A chip that stays away would otherwise fill the log with one line per second.
 void EMC230xComponent::log_result_(UpdateResult result, bool was_lost) {
+  const uint8_t device = this->driver_.get_address();
   if (this->driver_.take_watchdog_expired())
-    ESP_LOGW(TAG, "The chip's watchdog had expired: all fans were at full speed");
+    ESP_LOGW(TAG, "The watchdog of the chip at 0x%02X had expired: all fans were at full speed", device);
 
   const uint8_t lost_tach_signals = this->driver_.take_lost_tach_signals();
   for (uint8_t channel = 1; channel <= MAX_CHANNELS; channel++) {
     if (lost_tach_signals & (1 << (channel - 1))) {
       ESP_LOGW(TAG,
-               "Channel %u: tach signal lost while the chip held a target. Full speed for 30 s, then another try. "
+               "Chip 0x%02X, channel %u: tach signal lost while the chip held a target. Full speed for 30 s, then "
+               "another try. "
                "Check the tach wire. If the fan had stopped, raise min_drive",
-               channel);
+               device, channel);
     }
   }
 
@@ -76,36 +79,38 @@ void EMC230xComponent::log_result_(UpdateResult result, bool was_lost) {
     const Failure &failure = this->driver_.last_failure();
     const bool is_wrong_chip =
         failure.kind == Failure::Kind::WRONG_MODEL || failure.kind == Failure::Kind::OTHER_DEVICE;
-    if (!this->failing_ || (is_wrong_chip && failure.kind != this->wrong_chip_))
-      this->log_failure_(failure);
+    if (!this->failure_logged_ || (is_wrong_chip && failure.kind != this->wrong_chip_))
+      this->failure_logged_ = this->log_failure_(failure);
     if (is_wrong_chip)
       this->wrong_chip_ = failure.kind;
     this->failing_ = true;
     this->status_set_warning();
   }
-  if (this->driver_.is_lost() && !was_lost)
-    ESP_LOGE(TAG, "Chip lost: no good update for 3 s. Trying again every 5 s");
+  if (this->driver_.is_lost() && !was_lost && device != 0)
+    ESP_LOGE(TAG, "Chip at 0x%02X lost: no good update for 3 s. Trying again every 5 s", device);
   const std::optional<SearchReport> report = this->driver_.take_search_report();
   if (report.has_value())
     this->log_search_report_(*report);
   if (result == UpdateResult::OK && this->failing_) {
-    ESP_LOGI(TAG, "The chip works again");
+    ESP_LOGI(TAG, "The chip at 0x%02X works again", device);
     this->failing_ = false;
+    this->failure_logged_ = false;
     this->wrong_chip_ = Failure::Kind::NONE;
     this->status_clear_warning();
   }
 }
 
-void EMC230xComponent::log_failure_(const Failure &failure) {
+/// Returns false if there is nothing to say yet.
+bool EMC230xComponent::log_failure_(const Failure &failure) {
   const uint8_t device = this->driver_.get_address();
   switch (failure.kind) {
     case Failure::Kind::SETTINGS_LOST:
-      ESP_LOGW(TAG, "The chip has lost its settings: register 0x%02X is 0x%02X, not 0x%02X", failure.address,
-               failure.actual, failure.expected);
+      ESP_LOGW(TAG, "The chip at 0x%02X has lost its settings: register 0x%02X is 0x%02X, not 0x%02X", device,
+               failure.address, failure.actual, failure.expected);
       break;
     case Failure::Kind::NOT_STORED:
-      ESP_LOGW(TAG, "The chip did not store a setting: register 0x%02X is 0x%02X, not 0x%02X", failure.address,
-               failure.actual, failure.expected);
+      ESP_LOGW(TAG, "The chip at 0x%02X did not store a setting: register 0x%02X is 0x%02X, not 0x%02X", device,
+               failure.address, failure.actual, failure.expected);
       break;
     case Failure::Kind::WRONG_MODEL: {
       const char *expected = model_name(static_cast<Model>(failure.expected));
@@ -120,16 +125,18 @@ void EMC230xComponent::log_failure_(const Failure &failure) {
       break;
     }
     case Failure::Kind::OTHER_DEVICE:
-      ESP_LOGE(TAG, "The device at 0x%02X is not an EMC230x: register 0x%02X is 0x%02X, not 0x%02X. Check 'address'",
-               device, failure.address, failure.actual, failure.expected);
+      ESP_LOGE(TAG, "The device at 0x%02X is not an EMC230x: register 0x%02X is 0x%02X, not 0x%02X%s", device,
+               failure.address, failure.actual, failure.expected,
+               this->settings_.model == Model::AUTO ? "" : ". Check 'address'");
       break;
     case Failure::Kind::NOT_FOUND:
     case Failure::Kind::SEVERAL_FOUND:
-      break;  // the search report says more
+      return false;  // the search report says more, and what fails afterwards is still news
     default:
-      ESP_LOGW(TAG, "No answer at register 0x%02X", failure.address);
+      ESP_LOGW(TAG, "No answer from 0x%02X at register 0x%02X", device, failure.address);
       break;
   }
+  return true;
 }
 
 void EMC230xComponent::log_search_report_(const SearchReport &report) {
@@ -143,8 +150,14 @@ void EMC230xComponent::log_search_report_(const SearchReport &report) {
     ESP_LOGI(TAG, "Found an %s at 0x%02X", model_name(report.chips[0].model), report.chips[0].address);
     const uint8_t missing = this->settings_.channels_listed ? this->driver_.get_missing_channels() : 0;
     if (missing != 0) {
-      ESP_LOGW(TAG, "The channels list has channels that an %s does not have: 0x%02X (bit 0 is channel 1)",
-               model_name(report.chips[0].model), missing);
+      char names[3 * MAX_CHANNELS] = "";  // "3, 4, 5"
+      size_t length = 0;
+      for (uint8_t channel = 1; channel <= MAX_CHANNELS; channel++) {
+        if (missing & (1 << (channel - 1)))
+          length += snprintf(names + length, sizeof(names) - length, length == 0 ? "%u" : ", %u", channel);
+      }
+      ESP_LOGW(TAG, "The channels list has channels that an %s does not have: %s", model_name(report.chips[0].model),
+               names);
     }
     return;
   }
@@ -154,6 +167,11 @@ void EMC230xComponent::log_search_report_(const SearchReport &report) {
   }
   for (uint8_t i = 0; i < report.count; i++) {
     const FoundChip &chip = report.chips[i];
+    if (chip == FoundChip{this->settings_.model, this->settings_.address}) {
+      ESP_LOGW(TAG, "Found the %s at 0x%02X after all. The bus may be unreliable", model_name(chip.model),
+               chip.address);
+      continue;
+    }
     ESP_LOGW(TAG, "Found an %s. To use it, set 'model: %s' and 'address: 0x%02X'", model_name(chip.model),
              model_name(chip.model), chip.address);
   }

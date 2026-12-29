@@ -82,20 +82,39 @@ TEST(Search_find_chips, any_search__only_reads_the_two_ids_at_the_possible_addre
   FakeChip chip;
   bus.devices[0x4D] = &chip;
   find_chips(bus, 0);
-  std::vector<uint8_t> devices;
   for (const BusAccess &it : bus.accesses) {
-    devices.push_back(it.device);
+    EXPECT_TRUE(is_possible_address(Model::AUTO, it.device)) << int(it.device);
     EXPECT_EQ(it.access.kind, Access::Kind::READ);
     EXPECT_EQ(it.access.address, 0xFD);
     EXPECT_EQ(it.access.value, 2) << "registers read at once";
   }
-  EXPECT_EQ(devices, std::vector<uint8_t>(POSSIBLE_ADDRESSES.begin(), POSSIBLE_ADDRESSES.end()));
 }
 
-TEST(Search_find_chips, one_read_fails__the_other_chips_are_still_found) {
+TEST(Search_find_chips, any_single_read_fails__all_chips_are_found) {
+  for (size_t k = 0; k < 2 * POSSIBLE_ADDRESSES.size(); k++) {
+    SCOPED_TRACE(k);
+    FakeBus bus;
+    FakeChip first, second;
+    bus.devices = {{0x2C, &first}, {0x4D, &second}};
+    bus.fail_transfer(k);
+    EXPECT_EQ(found(find_chips(bus, 0)), (Found{{Model::EMC2305, 0x2C}, {Model::EMC2305, 0x4D}}));
+  }
+}
+
+TEST(Search_find_chips, a_chip_is_found__empty_addresses_are_read_a_second_time) {
   FakeBus bus;
-  FakeChip first, second;
-  bus.devices = {{0x2C, &first}, {0x4D, &second}};
-  bus.fail_transfer(0);
-  EXPECT_EQ(found(find_chips(bus, 0)), (Found{{Model::EMC2305, 0x4D}}));
+  FakeChip chip;
+  bus.devices[0x2E] = &chip;
+  find_chips(bus, 0b000001);
+  EXPECT_EQ(bus.count_accesses_to(0x2C), 0u) << "skipped";
+  EXPECT_EQ(bus.count_accesses_to(0x2D), 2u);
+  EXPECT_EQ(bus.count_accesses_to(0x2E), 1u);
+  EXPECT_EQ(bus.count_accesses_to(0x4D), 2u);
+}
+
+TEST(Search_find_chips, no_chip_is_found__every_address_is_read_once) {
+  // A bus that hangs makes every read slow.
+  FakeBus bus;
+  find_chips(bus, 0);
+  EXPECT_EQ(bus.accesses.size(), POSSIBLE_ADDRESSES.size());
 }

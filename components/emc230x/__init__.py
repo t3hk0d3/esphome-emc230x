@@ -210,11 +210,24 @@ def channels_of(config: ConfigType) -> list[int]:
     return config.get(CONF_CHANNELS, list(range(1, MODELS[config[CONF_MODEL]].channel_count + 1)))
 
 
-def others_on_the_bus(config: ConfigType, all_configs: list[ConfigType]) -> list[ConfigType]:
+def heard_buses(bus_id, full_config) -> set[str]:
+    """The bus itself and, behind a multiplexer, those in front of it: a transfer reaches the devices on all of them."""
+    buses = {bus_id.id}
+    path = full_config.get_path_for_id(bus_id)[:-1]
+    while path:
+        parent = full_config.get_config_for_path(path)
+        if isinstance(parent, dict) and CONF_I2C_ID in parent:
+            return buses | heard_buses(parent[CONF_I2C_ID], full_config)
+        path = path[:-1]
+    return buses
+
+
+def others_on_the_bus(config: ConfigType, full_config) -> list[ConfigType]:
+    buses = heard_buses(config[CONF_I2C_ID], full_config)
     return [
         other
-        for other in all_configs
-        if other[CONF_ID].id != config[CONF_ID].id and other[CONF_I2C_ID].id == config[CONF_I2C_ID].id
+        for other in full_config[DOMAIN]
+        if other[CONF_ID].id != config[CONF_ID].id and other[CONF_I2C_ID].id in buses
     ]
 
 
@@ -235,7 +248,7 @@ def final_validate_bus(config: ConfigType) -> ConfigType:
 
 def final_validate_others(config: ConfigType) -> ConfigType:
     """Refuses two entries for what may be one chip: each would undo what the other one sets."""
-    for other in others_on_the_bus(config, fv.full_config.get()[DOMAIN]):
+    for other in others_on_the_bus(config, fv.full_config.get()):
         if config[CONF_MODEL] == MODEL_AUTO:
             raise cv.Invalid(
                 f"'model: auto' is for a single chip on the bus, but {other[CONF_ID]} is on it too. Name the model and "
@@ -276,7 +289,7 @@ def final_validate_channel(config: ConfigType) -> ConfigType:
 
 
 async def to_code(config: ConfigType) -> None:
-    others = [other[CONF_ADDRESS] for other in others_on_the_bus(config, CORE.config[DOMAIN])]
+    others = [other[CONF_ADDRESS] for other in others_on_the_bus(config, CORE.config)]
     settings = cg.StructInitializer(
         Settings,
         ("model", MODELS[config[CONF_MODEL]].code),

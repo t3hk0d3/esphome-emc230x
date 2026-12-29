@@ -24,8 +24,9 @@ struct SearchReport {
   bool operator==(const SearchReport &) const = default;
 };
 
-/// Reads the IDs at every address the family can have, and writes nothing. An address where a read fails counts as
-/// empty. Every read restarts the watchdog of the chip it reaches.
+/// Reads the IDs at every address the family can have, and writes nothing. An address where the read fails counts as
+/// empty; if there is a chip elsewhere, only after a second try. Every read restarts the watchdog of the chip it
+/// reaches.
 /// @param skipped bit n is POSSIBLE_ADDRESSES[n], which is then not accessed
 SearchReport find_chips(RegisterBus &bus, uint8_t skipped);
 

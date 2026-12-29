@@ -239,6 +239,12 @@ ACCEPTED = {
     + chips(chip("EMC2305", 0x4D, "chip_a", "bus_a"), chip("EMC2305", 0x4D, "chip_b", "bus_b")),
     "same_address_behind_a_multiplexer": MULTIPLEXER
     + chips(chip("EMC2305", 0x4D, "chip_a", "bus_a"), chip("EMC2305", 0x4D, "chip_b", "bus_b")),
+    "auto_on_both_channels_of_a_multiplexer": MULTIPLEXER
+    + chips(chip("auto", None, "chip_a", "bus_a"), chip("auto", None, "chip_b", "bus_b")),
+    "auto_in_front_of_a_multiplexer": MULTIPLEXER
+    + chips(chip("auto", None, "chip_a", "bus_main"), chip("EMC2305", 0x4D, "chip_b", "bus_b")),
+    "chips_around_a_multiplexer": MULTIPLEXER
+    + chips(chip("EMC2305", 0x2C, "chip_a", "bus_main"), chip("EMC2305", 0x4D, "chip_b", "bus_b")),
     "auto_and_another_chip_on_two_buses": SECOND_BUS
     + chips(chip("auto", None, "chip_a", "bus_a"), chip("EMC2305", 0x4D, "chip_b", "bus_b")),
     "auto_on_two_buses": SECOND_BUS + chips(chip("auto", None, "chip_a", "bus_a"), chip("auto", None, "chip_b", "bus_b")),
@@ -295,6 +301,14 @@ REFUSED = {
     "auto_and_another_chip_on_the_bus": (
         chips(chip("EMC2305", 0x4D, "chip_a"), chip("auto", None, "chip_b")),
         "'model: auto' is for a single chip on the bus, but chip_a is on it too",
+    ),
+    "auto_behind_a_multiplexer_with_a_chip_in_front_of_it": (
+        MULTIPLEXER + chips(chip("EMC2305", 0x4D, "chip_a", "bus_main"), chip("auto", None, "chip_b", "bus_b")),
+        "'model: auto' is for a single chip on the bus, but chip_a is on it too",
+    ),
+    "same_address_behind_and_in_front_of_a_multiplexer": (
+        MULTIPLEXER + chips(chip("EMC2305", 0x4D, "chip_a", "bus_main"), chip("EMC2305", 0x4D, "chip_b", "bus_b")),
+        "chip_a and chip_b have the same address 0x4D on the same I2C bus",
     ),
     "auto_twice_on_the_bus": (
         chips(chip("auto", None, "chip_a"), chip("auto", None, "chip_b")),
@@ -475,6 +489,7 @@ def generated(tmp_path_factory) -> dict[str, str]:
     folder = tmp_path_factory.mktemp("generated")
     cases = {"all_keys": ALL_KEYS, "two_chips": TWO_CHIPS, "four_chips": FOUR_CHIPS}
     cases |= {name: ACCEPTED[name] for name in ["auto", "auto_with_channels", "fan_only_channel", "fan_restore_mode"]}
+    cases["multiplexer"] = ACCEPTED["chips_around_a_multiplexer"]
     with ThreadPoolExecutor() as pool:
         return dict(zip(cases, pool.map(lambda case: generated_code(folder / case[0], case[1]), cases.items())))
 
@@ -580,3 +595,9 @@ def test_generated_code__passes_auto_on(generated, name, expected):
 def test_generated_code__creates_the_fan(generated, name, restore_mode):
     assert "EMC230xFan(chip, 1)" in generated[name]
     assert f"set_restore_mode(fan::FanRestoreMode::{restore_mode})" in generated[name]
+
+
+def test_generated_code__skips_a_chip_in_front_of_the_multiplexer(generated):
+    # The chip behind it hears the one in front of it, but not the other way round.
+    assert ".other_addresses = 0x01" in settings_of(generated["multiplexer"], "chip_b")
+    assert ".other_addresses = 0x00" in settings_of(generated["multiplexer"], "chip_a")
