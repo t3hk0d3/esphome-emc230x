@@ -27,7 +27,7 @@ UpdateResult Driver::run_update(uint32_t now_ms) {
       this->lost_ = true;
       // Probably the YAML does not fit the board. This reads other chips, but the pause that follows is long enough for
       // the watchdog of each of them.
-      if (!this->seen_)
+      if (!this->seen_ && this->settings_.model != Model::AUTO)
         this->search_report_ = find_chips(this->bus_, this->settings_.other_addresses);
     }
     return UpdateResult::FAILED;
@@ -116,8 +116,12 @@ uint8_t Driver::take_lost_tach_signals() {
   return channels;
 }
 
+uint8_t Driver::get_missing_channels() const {
+  return this->settings_.channels_in_use & ~channels_mask(this->channel_count_());
+}
+
 bool Driver::is_in_use_(uint8_t channel) const {
-  return channel >= 1 && channel <= this->channel_count_() && (this->settings_.channels_in_use & (1 << (channel - 1)));
+  return channel >= 1 && channel <= MAX_CHANNELS && (this->settings_.channels_in_use & (1 << (channel - 1)));
 }
 
 void Driver::clear_readings_() {
@@ -149,6 +153,29 @@ uint8_t Driver::wanted_duty_(uint8_t channel) const {
   return state.wants_target ? DUTY_FULL : state.duty;  // the duty of a channel that is not in use is always full
 }
 
+/// Searches for the chip to use. Once found it stays the one until the ESP32 restarts: if it drops out later, another
+/// chip that answers is not a replacement.
+bool Driver::find_chip_() {
+  const SearchReport report = find_chips(this->bus_, this->settings_.other_addresses);
+  if (report != this->last_search_) {
+    this->last_search_ = report;
+    this->search_report_ = report;
+  }
+  if (report.count == 1) {
+    this->chip_ = report.chips[0];
+    return true;
+  }
+  // Nobody controls the fans of several chips, so their watchdogs have to help. One that cannot be reached must not
+  // keep the others from it.
+  for (uint8_t i = 0; i < report.count; i++) {
+    if (!this->bus_.write(report.chips[i].address, REG_CONFIGURATION, WATCHDOG_ONLY))
+      this->failed_transfers_++;
+  }
+  this->last_failure_ = {report.count == 0 ? Failure::Kind::NOT_FOUND : Failure::Kind::SEVERAL_FOUND, REG_PRODUCT_ID, 0,
+                         0};
+  return false;
+}
+
 /// Whether the chip is the one it should be. With another one the driver would leave fans that it does not know of at
 /// whatever speed they have, and its traffic would keep that chip's watchdog from helping them.
 bool Driver::check_ids_() {
@@ -156,8 +183,8 @@ bool Driver::check_ids_() {
   if (!this->read_(REG_PRODUCT_ID, ids, sizeof(ids)))
     return false;
   const std::optional<Model> model = model_from_ids(ids[0], ids[1]);
-  const uint8_t expected = static_cast<uint8_t>(this->settings_.model);
-  if (model == this->settings_.model) {
+  const uint8_t expected = static_cast<uint8_t>(this->chip_.model);
+  if (model == this->chip_.model) {
     this->seen_ = true;
     return true;
   }
@@ -169,12 +196,14 @@ bool Driver::check_ids_() {
     return false;
   }
   // Whatever the settings say about the watchdog: it is all that can bring these fans to full speed.
-  if (this->write_(REG_CONFIGURATION, CONFIGURATION_NO_BUS_TIMEOUT | CONFIGURATION_WATCHDOG))
+  if (this->write_(REG_CONFIGURATION, WATCHDOG_ONLY))
     this->last_failure_ = {Failure::Kind::WRONG_MODEL, REG_PRODUCT_ID, expected, ids[0]};
   return false;
 }
 
 bool Driver::start_sequence_(uint32_t now_ms) {
+  if (this->chip_.model == Model::AUTO && !this->find_chip_())
+    return false;
   if (!this->check_ids_())
     return false;
 
@@ -493,7 +522,7 @@ bool Driver::restore_ramp_(uint8_t channel) {
 }
 
 bool Driver::write_(uint8_t address, uint8_t value) {
-  if (this->bus_.write(this->settings_.address, address, value))
+  if (this->bus_.write(this->chip_.address, address, value))
     return true;
   this->last_failure_ = {Failure::Kind::TRANSFER, address, 0, 0};
   this->failed_transfers_++;
@@ -509,7 +538,7 @@ bool Driver::write_all_channels_(uint8_t channel_1_address, uint8_t value) {
 }
 
 bool Driver::read_(uint8_t address, uint8_t *data, size_t length) {
-  if (this->bus_.read(this->settings_.address, address, data, length))
+  if (this->bus_.read(this->chip_.address, address, data, length))
     return true;
   this->last_failure_ = {Failure::Kind::TRANSFER, address, 0, 0};
   this->failed_transfers_++;

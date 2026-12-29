@@ -74,6 +74,8 @@ uint8_t pwm_base_mask_45(uint8_t channel_count);
 // Configuration. The chip's own SMBus time-out stays off, as after power-on.
 constexpr uint8_t CONFIGURATION_NO_BUS_TIMEOUT = 0x40;
 constexpr uint8_t CONFIGURATION_WATCHDOG = 0x20;
+/// For a chip that the driver does not control
+constexpr uint8_t WATCHDOG_ONLY = CONFIGURATION_NO_BUS_TIMEOUT | CONFIGURATION_WATCHDOG;
 constexpr uint8_t CONFIGURATION_MASK = 0xE3;
 
 constexpr uint8_t STATUS_WATCHDOG_EXPIRED = 0x80;

@@ -2108,6 +2108,49 @@ TEST(Driver_run_update, any_model_whose_watchdog_expired__the_next_start_takes_n
   });
 }
 
+TEST(Driver_run_update, any_model_whose_watchdog_expired_before_a_start__the_next_start_takes_no_extra_read) {
+  for_every_chip([](Model model, bool spare) {
+    const auto accesses_of_a_later_start = [&](bool expires) {
+      ModelBench bench(model, spare);
+      bench.update();
+      if (expires)
+        bench.chip.expire_watchdog(true);
+      bench.driver.set_tach_edges(3);
+      bench.update();
+      bench.update();
+      bench.update();
+      bench.driver.set_tach_edges(5);
+      bench.chip.accesses.clear();
+      EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+      return bench.chip.accesses.size();
+    };
+    EXPECT_EQ(accesses_of_a_later_start(true), accesses_of_a_later_start(false));
+  });
+}
+
+TEST(Driver_run_update, any_model_whose_bits_of_missing_fans_read_as_1__starts_anyway) {
+  class NoisyChip : public FakeChip {
+   public:
+    using FakeChip::FakeChip;
+    bool read(uint8_t device, uint8_t address, uint8_t *data, size_t length) override {
+      const bool ok = FakeChip::read(device, address, data, length);
+      if (address == 0x29 || address == 0x2A || address == 0x2B)
+        data[0] |= 0xFF << this->fan_count();
+      if (address == 0x2D && this->fan_count() < 3)
+        data[0] |= 0xFF << 2 * this->fan_count();
+      return ok;
+    }
+  };
+  for (Model model : ALL_MODELS) {
+    SCOPED_TRACE(model_name(model));
+    NoisyChip chip(model);
+    Settings settings;
+    settings.fan_alerts = true;
+    Driver driver(chip, ModelBench::for_chip(settings, model, chip.fan_count()));
+    EXPECT_EQ(driver.run_update(0), UpdateResult::STARTED);
+  }
+}
+
 TEST(Driver_run_update, any_model_and_transfer_k_of_the_start_fails__the_next_good_updates_bring_full_speed) {
   for_every_chip([](Model model, bool spare) {
     ModelBench complete(model, spare);
@@ -2289,6 +2332,7 @@ TEST(Driver_run_update, another_model_and_its_watchdog_cannot_be_switched_on__tr
   bench.bus.devices[ADDRESS] = &chip;
   bench.bus.fail_transfer(1);
   EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+  EXPECT_EQ(bench.driver.last_failure().kind, Failure::Kind::TRANSFER);
   EXPECT_EQ(bench.driver.get_failed_transfers(), 1u);
   EXPECT_EQ(chip.registers[0x20], 0x40);
   EXPECT_EQ(bench.update(), UpdateResult::FAILED);
@@ -2466,4 +2510,311 @@ TEST(Driver_run_update, paused_before_the_chip_counts_as_lost__there_is_no_searc
   for (int i = 0; i < 30; i++)
     bench.update();
   EXPECT_EQ(searches(bench.bus), 0u);
+}
+
+// --- run_update: model auto ---
+
+TEST(Driver_run_update, auto_with_one_chip__uses_it_from_the_first_update) {
+  for (Model model : ALL_MODELS) {
+    for (uint8_t address : POSSIBLE_ADDRESSES) {
+      if (!is_possible_address(model, address))
+        continue;
+      SCOPED_TRACE(std::string(model_name(model)) + " at " + std::to_string(address));
+      BusBench bench(Model::AUTO);
+      FakeChip chip(model);
+      bench.bus.devices[address] = &chip;
+      EXPECT_EQ(bench.driver.get_model(), Model::AUTO);
+      EXPECT_EQ(bench.driver.get_address(), 0);
+      EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+      EXPECT_EQ(bench.driver.get_model(), model);
+      EXPECT_EQ(bench.driver.get_address(), address);
+      EXPECT_EQ(bench.driver.take_search_report(), report_of({{model, address}}));
+
+      const size_t all = bench.bus.accesses.size(), its = bench.bus.count_accesses_to(address);
+      for (int i = 0; i < 10; i++)
+        bench.update();
+      EXPECT_EQ(bench.driver.last_failure().kind, Failure::Kind::NONE);
+      EXPECT_EQ(bench.bus.accesses.size() - all, bench.bus.count_accesses_to(address) - its) << "other addresses";
+      EXPECT_EQ(bench.driver.take_search_report(), std::nullopt);
+    }
+  }
+}
+
+TEST(Driver_run_update, auto_with_fan_alerts__asks_only_for_existing_fans) {
+  Settings settings;
+  settings.fan_alerts = true;
+  BusBench bench(Model::AUTO, settings);
+  FakeChip chip(Model::EMC2302, true);
+  bench.bus.devices[0x2E] = &chip;
+  EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+  EXPECT_EQ(chip.registers[0x29], 0b00011);
+}
+
+TEST(Driver_run_update, auto_and_chips_of_others__are_not_accessed) {
+  Settings settings;
+  settings.other_addresses = 0b000001;  // 0x2C
+  BusBench bench(Model::AUTO, settings);
+  FakeChip other, chip;
+  bench.bus.devices = {{0x2C, &other}, {0x4D, &chip}};
+  EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+  EXPECT_EQ(bench.driver.get_address(), 0x4D);
+  EXPECT_EQ(bench.bus.count_accesses_to(0x2C), 0u);
+}
+
+TEST(Driver_run_update, auto_without_a_chip__fails_and_writes_nothing) {
+  BusBench bench(Model::AUTO);
+  ForeignDevice foreign(0x5D);
+  bench.bus.devices[0x2D] = &foreign;
+  EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+  EXPECT_EQ(bench.driver.last_failure().kind, Failure::Kind::NOT_FOUND);
+  for (int i = 0; i < 20; i++)
+    bench.update();
+  EXPECT_TRUE(bench.bus.writes().empty());
+  EXPECT_EQ(bench.driver.get_failed_transfers(), 0u);
+}
+
+TEST(Driver_run_update, auto_without_a_chip__searches_in_every_update_and_after_3_s_every_5_s) {
+  BusBench bench(Model::AUTO);
+  std::vector<uint32_t> times;
+  for (int i = 0; i < 16; i++) {
+    const size_t before = searches(bench.bus);
+    bench.update();
+    if (searches(bench.bus) != before)
+      times.push_back(bench.now);
+  }
+  EXPECT_EQ(times, (std::vector<uint32_t>{1000, 2000, 3000, 4000, 9000, 14000}));
+}
+
+TEST(Driver_take_search_report, auto_without_a_chip__gives_one_report_for_all_searches) {
+  BusBench bench(Model::AUTO);
+  int reports = 0;
+  for (int i = 0; i < 30; i++) {
+    bench.update();
+    const auto report = bench.driver.take_search_report();
+    if (report.has_value()) {
+      reports++;
+      EXPECT_EQ(report->count, 0);
+    }
+  }
+  EXPECT_EQ(reports, 1);
+}
+
+TEST(Driver_run_update, auto_and_the_chip_comes_later__is_found_without_a_restart) {
+  BusBench bench(Model::AUTO);
+  FakeChip chip(Model::EMC2302);
+  for (int i = 0; i < 9; i++)
+    bench.update();
+  bench.driver.take_search_report();
+  bench.bus.devices[0x2E] = &chip;
+  std::vector<UpdateResult> results;
+  for (int i = 0; i < 5; i++)
+    results.push_back(bench.update());
+  EXPECT_EQ(std::count(results.begin(), results.end(), UpdateResult::STARTED), 1);
+  EXPECT_EQ(bench.driver.take_search_report(), report_of({{Model::EMC2302, 0x2E}}));
+}
+
+TEST(Driver_run_update, auto_with_several_chips__only_switches_every_watchdog_on) {
+  for (bool watchdog : {true, false}) {
+    SCOPED_TRACE(watchdog);
+    Settings settings;
+    settings.watchdog = watchdog;
+    BusBench bench(Model::AUTO, settings);
+    FakeChip first(Model::EMC2303), second(Model::EMC2305);
+    bench.bus.devices = {{0x2C, &first}, {0x4D, &second}};
+    EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+    EXPECT_EQ(bench.driver.last_failure().kind, Failure::Kind::SEVERAL_FOUND);
+    EXPECT_EQ(as_numbers(bench.bus.writes()), (DeviceWrites{{0x2C, 0x20, 0x60}, {0x4D, 0x20, 0x60}}));
+    for (int i = 0; i < 20; i++)
+      EXPECT_NE(bench.update(), UpdateResult::STARTED);
+    for (const BusAccess &it : bench.bus.writes()) {
+      EXPECT_EQ(it.access.address, 0x20);
+      EXPECT_EQ(it.access.value, 0x60);
+    }
+    EXPECT_EQ(bench.driver.get_failed_transfers(), 0u);
+  }
+}
+
+TEST(Driver_run_update, auto_with_several_chips__leaves_them_alone_long_enough_for_their_watchdogs) {
+  BusBench bench(Model::AUTO);
+  FakeChip first(Model::EMC2303), second(Model::EMC2305);
+  bench.bus.devices = {{0x2C, &first}, {0x4D, &second}};
+  uint32_t last_access = 0, longest_pause = 0;
+  for (int i = 0; i < 20; i++) {
+    bench.bus.accesses.clear();
+    bench.update();
+    if (bench.bus.accesses.empty())
+      continue;
+    longest_pause = std::max(longest_pause, bench.now - last_access);
+    last_access = bench.now;
+  }
+  EXPECT_GT(longest_pause, 4000u);
+}
+
+TEST(Driver_take_search_report, auto_with_several_chips__names_all_of_them_once) {
+  BusBench bench(Model::AUTO);
+  FakeChip first(Model::EMC2303), second(Model::EMC2305);
+  bench.bus.devices = {{0x2C, &first}, {0x4D, &second}};
+  bench.update();
+  EXPECT_EQ(bench.driver.take_search_report(), report_of({{Model::EMC2303, 0x2C}, {Model::EMC2305, 0x4D}}));
+  for (int i = 0; i < 20; i++) {
+    bench.update();
+    EXPECT_EQ(bench.driver.take_search_report(), std::nullopt);
+  }
+}
+
+TEST(Driver_run_update, auto_with_several_chips_and_one_write_fails__the_others_still_get_theirs) {
+  BusBench bench(Model::AUTO);
+  FakeChip first(Model::EMC2303), second(Model::EMC2305);
+  bench.bus.devices = {{0x2C, &first}, {0x4D, &second}};
+  bench.bus.fail_transfer(6);  // the first after the search
+  EXPECT_EQ(bench.update(), UpdateResult::FAILED);
+  EXPECT_EQ(bench.driver.last_failure().kind, Failure::Kind::SEVERAL_FOUND);
+  EXPECT_EQ(bench.driver.get_failed_transfers(), 1u);
+  EXPECT_EQ(first.registers[0x20], 0x40);
+  EXPECT_EQ(second.registers[0x20], 0x60);
+  bench.update();
+  EXPECT_EQ(first.registers[0x20], 0x60);
+}
+
+TEST(Driver_run_update, auto_and_all_but_one_of_several_chips_go__uses_the_last_one) {
+  BusBench bench(Model::AUTO);
+  FakeChip first(Model::EMC2303), second(Model::EMC2305);
+  bench.bus.devices = {{0x2C, &first}, {0x4D, &second}};
+  bench.update();
+  bench.bus.devices.erase(0x2C);
+  EXPECT_EQ(bench.update(), UpdateResult::STARTED);
+  EXPECT_EQ(bench.driver.get_address(), 0x4D);
+}
+
+TEST(Driver_run_update, auto_and_the_chip_drops_out__stays_with_its_address) {
+  BusBench bench(Model::AUTO);
+  FakeChip chip, other;
+  bench.bus.devices[0x2D] = &chip;
+  bench.update();
+  bench.update();
+  const size_t before = searches(bench.bus);
+  bench.bus.devices = {{0x4C, &other}};
+  for (int i = 0; i < 20; i++)
+    EXPECT_NE(bench.update(), UpdateResult::STARTED);
+  EXPECT_EQ(searches(bench.bus), before);
+  EXPECT_EQ(bench.bus.count_accesses_to(0x4C), 1u) << "the first search";
+  bench.bus.devices[0x2D] = &chip;
+  std::vector<UpdateResult> results;
+  for (int i = 0; i < 6; i++)
+    results.push_back(bench.update());
+  EXPECT_EQ(std::count(results.begin(), results.end(), UpdateResult::STARTED), 1);
+}
+
+TEST(Driver_run_update, auto_and_transfer_k_of_the_first_update_fails__no_other_device_is_written) {
+  BusBench complete(Model::AUTO);
+  FakeChip whole(Model::EMC2303);
+  complete.bus.devices[0x2D] = &whole;
+  complete.update();
+  for (size_t k = 0; k < complete.bus.accesses.size(); k++) {
+    SCOPED_TRACE(k);
+    BusBench bench(Model::AUTO);
+    FakeChip chip(Model::EMC2303);
+    bench.bus.devices[0x2D] = &chip;
+    bench.bus.fail_transfer(k);
+    // An address without a chip may just as well fail.
+    const bool harmless = k < 6 && k != 1;
+    EXPECT_EQ(bench.update(), harmless ? UpdateResult::STARTED : UpdateResult::FAILED);
+    EXPECT_EQ(bench.update(), harmless ? UpdateResult::OK : UpdateResult::STARTED);
+    for (const BusAccess &it : bench.bus.writes())
+      EXPECT_EQ(it.device, 0x2D);
+  }
+}
+
+// --- the other methods with model auto ---
+
+TEST(Driver_set_duty, auto_before_the_chip_is_known__is_in_effect_later) {
+  BusBench bench(Model::AUTO);
+  FakeChip chip(Model::EMC2303);
+  for (uint8_t channel = 1; channel <= 5; channel++)
+    EXPECT_TRUE(bench.driver.set_duty(channel, 40 + channel));
+  bench.update();
+  bench.bus.devices[0x2C] = &chip;
+  for (int i = 0; i < 6; i++)
+    bench.update();
+  EXPECT_EQ(chip.effective_duty(1), 41);
+  EXPECT_EQ(chip.effective_duty(2), 42);
+  EXPECT_EQ(chip.effective_duty(3), 43);
+}
+
+TEST(Driver_set_target_rpm, auto_before_the_chip_is_known__is_in_effect_later) {
+  BusBench bench(Model::AUTO);
+  FakeChip chip(Model::EMC2302);
+  chip.set_count(2, 2000);
+  EXPECT_EQ(bench.driver.set_target_rpm(2, 1000.0f), TargetResult::ACCEPTED);
+  bench.bus.devices[0x2F] = &chip;
+  for (int i = 0; i < 8; i++)
+    bench.update();
+  EXPECT_TRUE(bench.driver.is_rpm_controlled(2));
+}
+
+TEST(Driver_set_duty, auto_and_a_channel_the_chip_lacks__is_accepted_without_effect) {
+  BusBench bench(Model::AUTO);
+  FakeChip chip(Model::EMC2302);
+  bench.bus.devices[0x2F] = &chip;
+  bench.driver.set_duty(3, 100);
+  bench.driver.set_target_rpm(4, 1000.0f);
+  bench.update();
+  bench.update();
+  EXPECT_TRUE(bench.driver.set_duty(3, 50));
+  EXPECT_EQ(bench.driver.set_target_rpm(4, 1000.0f), TargetResult::ACCEPTED);
+  for (int i = 0; i < 5; i++)
+    EXPECT_EQ(bench.update(), UpdateResult::OK);
+  for (uint8_t channel : {3, 4, 5}) {
+    EXPECT_EQ(bench.driver.get_rpm(channel).state, RpmState::NO_READING);
+    EXPECT_FALSE(bench.driver.is_stalled(channel));
+    EXPECT_FALSE(bench.driver.is_rpm_controlled(channel));
+  }
+  for (const BusAccess &it : bench.bus.accesses)
+    EXPECT_FALSE(it.device == 0x2F && chip.is_spare(it.access.address)) << std::hex << int(it.access.address);
+}
+
+TEST(Driver_set_duty, auto_and_a_channel_that_is_not_listed__is_refused) {
+  Settings settings;
+  settings.channels_in_use = 0b00011;
+  BusBench bench(Model::AUTO, settings);
+  FakeChip chip;
+  bench.bus.devices[0x2F] = &chip;
+  EXPECT_FALSE(bench.driver.set_duty(3, 100));
+  bench.update();
+  EXPECT_FALSE(bench.driver.set_duty(3, 100));
+  EXPECT_FALSE(bench.driver.set_duty(6, 100));
+}
+
+TEST(Driver_get_missing_channels, chip_not_known_yet__is_none) {
+  BusBench bench(Model::AUTO);
+  bench.update();
+  EXPECT_EQ(bench.driver.get_missing_channels(), 0);
+}
+TEST(Driver_get_missing_channels, chip_has_every_channel_in_use__is_none) {
+  Settings settings;
+  settings.channels_in_use = 0b00101;
+  BusBench bench(Model::AUTO, settings);
+  FakeChip chip(Model::EMC2303);
+  bench.bus.devices[0x2C] = &chip;
+  bench.update();
+  EXPECT_EQ(bench.driver.get_missing_channels(), 0);
+}
+TEST(Driver_get_missing_channels, chip_lacks_channels_in_use__are_these) {
+  Settings settings;
+  settings.channels_in_use = 0b10110;
+  BusBench bench(Model::AUTO, settings);
+  FakeChip chip(Model::EMC2302);
+  bench.bus.devices[0x2E] = &chip;
+  bench.update();
+  EXPECT_EQ(bench.driver.get_missing_channels(), 0b10100);
+}
+
+TEST(Driver_get_model, named_model__is_that_of_the_settings) {
+  BusBench bench(Model::EMC2303);
+  EXPECT_EQ(bench.driver.get_model(), Model::EMC2303);
+  EXPECT_EQ(bench.driver.get_address(), ADDRESS);
+  for (int i = 0; i < 5; i++)
+    bench.update();
+  EXPECT_EQ(bench.driver.get_model(), Model::EMC2303);
+  EXPECT_EQ(bench.driver.get_address(), ADDRESS);
 }

@@ -51,6 +51,8 @@ struct Failure {
     NOT_STORED,     // the chip did not keep what this update wrote
     WRONG_MODEL,    // another chip of the family; expected and actual are product IDs
     OTHER_DEVICE,   // not a chip of the family
+    NOT_FOUND,      // Model::AUTO: no chip of the family is on the bus
+    SEVERAL_FOUND,  // Model::AUTO: it cannot be told which one is meant
   } kind{Kind::NONE};
   uint8_t address{0};
   uint8_t expected{0};
@@ -59,7 +61,8 @@ struct Failure {
 
 class Driver {
  public:
-  Driver(RegisterBus &bus, const Settings &settings) : bus_(bus), settings_(settings) {}
+  Driver(RegisterBus &bus, const Settings &settings)
+      : bus_(bus), settings_(settings), chip_{settings.model, settings.address} {}
 
   /// The only call that accesses the chip.
   UpdateResult run_update(uint32_t now_ms);
@@ -100,6 +103,12 @@ class Driver {
   /// Which chips are on the bus; once after each search. There is one search, if the chip counts as lost without ever
   /// having been seen. The driver does not use what it finds.
   std::optional<SearchReport> take_search_report();
+  /// Model::AUTO until a chip has been found
+  Model get_model() const { return this->chip_.model; }
+  /// 0 until a chip has been found
+  uint8_t get_address() const { return this->chip_.address; }
+  /// Channels in use that the chip does not have; bit n-1 is channel n. Only with Model::AUTO, once it is found.
+  uint8_t get_missing_channels() const;
 
  protected:
   struct Channel {
@@ -121,7 +130,7 @@ class Driver {
     TachMonitor tach;
   };
 
-  uint8_t channel_count_() const { return channel_count(this->settings_.model); }
+  uint8_t channel_count_() const { return channel_count(this->chip_.model); }
   bool is_in_use_(uint8_t channel) const;
   void clear_readings_();
   uint8_t configuration_() const;
@@ -131,6 +140,7 @@ class Driver {
   bool staggers_() const { return this->settings_.watchdog && this->settings_.stagger_time_ms != 0; }
   uint8_t wanted_duty_(uint8_t channel) const;
 
+  bool find_chip_();
   bool check_ids_();
   bool start_sequence_(uint32_t now_ms);
   bool check_full_speeds_();
@@ -153,6 +163,7 @@ class Driver {
 
   RegisterBus &bus_;
   Settings settings_;
+  FoundChip chip_;  // the one that is used; Model::AUTO until it is found
   Failure last_failure_;
 
   std::array<Channel, MAX_CHANNELS> channels_{};  // index 0 is channel 1
@@ -174,8 +185,9 @@ class Driver {
   bool last_attempt_failed_{false};
   bool last_result_was_ok_{false};
   bool lost_{false};
-  bool seen_{false};  // the right chip has answered since boot
-  std::optional<SearchReport> search_report_;
+  bool seen_{false};                           // the right chip has answered since boot
+  std::optional<SearchReport> search_report_;  // not taken yet
+  std::optional<SearchReport> last_search_;    // Model::AUTO only
   bool start_is_due_{true};
   bool paused_{false};
   bool watchdog_expired_{false};
